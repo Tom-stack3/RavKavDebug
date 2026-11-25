@@ -36,6 +36,7 @@ object Report {
     class Event(val record: Int, val file: String, val decoded: En1545.Result)
 
     class Decoded(
+        val layout: Layout,
         val app: Calypso.AppInfo?,
         val environment: List<Pair<Int, En1545.Result>>,
         val contracts: List<Contract>,
@@ -47,8 +48,10 @@ object Report {
         val env get() = environment.firstOrNull()?.second
     }
 
-    fun decode(d: CardDump): Decoded {
-        val env = d.file(Content.ENVIRONMENT).flatMap { f -> f.records.map { it.number to RavKav.describe(En1545.decode(RavKav.ENVIRONMENT, it.data)) } }
+    fun decode(d: CardDump, layout: Layout = Layout.CARDPEEK): Decoded {
+        val env = d.file(Content.ENVIRONMENT).flatMap { f ->
+            f.records.filterNot { it.data.isAllZero() }.map { it.number to RavKav.describe(En1545.decode(RavKav.environment(layout), it.data)) }
+        }
 
         val counterFile = d.file(Content.COUNTERS).firstOrNull()?.records?.firstOrNull()?.data
         val counters: List<Long>
@@ -66,21 +69,35 @@ object Report {
         val contracts = d.file(Content.CONTRACTS).flatMap { f ->
             f.records.map { r ->
                 index++
-                Contract(index, r.number, f.spec.name, RavKav.describe(En1545.decode(RavKav.CONTRACT, r.data)),
+                Contract(index, r.number, f.spec.name, RavKav.describe(En1545.decode(RavKav.contract(layout), r.data)),
                     counters.getOrNull(index - 1))
             }
         }
         fun events(c: Content) = d.file(c).flatMap { f ->
-            f.records.filterNot { it.data.isAllZero() }.map { Event(it.number, f.spec.name, RavKav.describe(En1545.decode(RavKav.EVENT, it.data))) }
+            f.records.filterNot { it.data.isAllZero() }.map { Event(it.number, f.spec.name, RavKav.describe(En1545.decode(RavKav.event(layout), it.data))) }
         }
-        return Decoded(d.fci?.let(Calypso::parseFci), env, contracts, events(Content.EVENTS), events(Content.SPECIAL_EVENTS),
+        return Decoded(layout, d.fci?.let(Calypso::parseFci), env, contracts, events(Content.EVENTS), events(Content.SPECIAL_EVENTS),
             counters, counterSource)
     }
 
+    // ---- Layout-independent accessors ---------------------------------------------------------
+
+    /** 2 = trips, 3 = money (agorot). */
+    private fun counterUse(r: En1545.Result): Int? = r["ContractCounterUse"]?.toInt() ?: r["ContractTariff"]?.let(RavKav::tariffUse)
+    private fun ettA(r: En1545.Result): Long? = r["ContractTicketType"] ?: r["ContractTariff"]?.and(0x3F)
+    private fun isMoney(r: En1545.Result) = counterUse(r) == 3 || ettA(r) == 6L
+    private fun isTrips(r: En1545.Result) = counterUse(r) == 2 || ettA(r) in setOf(1L, 7L)
+    private fun startDate(x: Decoded, r: En1545.Result): String? = r["ContractStartDate"]?.let {
+        if (x.layout == Layout.CARDPEEK) RavKav.invertedDate(it) else RavKav.date(it)
+    }
+    private fun eventType(r: En1545.Result): Long? = r["EventType"] ?: r["EventCode"]?.and(0xF)
+    private fun transport(r: En1545.Result): String? =
+        r["EventLineType"]?.let(RavKav::lineType) ?: r["EventCode"]?.let { RavKav.transportMd(it shr 4) }
+
     // ---- Pages --------------------------------------------------------------------------------
 
-    fun pages(d: CardDump): List<Page> {
-        val x = decode(d)
+    fun pages(d: CardDump, layout: Layout = Layout.CARDPEEK): List<Page> {
+        val x = decode(d, layout)
         return listOf(summary(d, x), decodedPage(x), filesPage(d, x))
     }
 
@@ -96,12 +113,23 @@ object Report {
         x.app?.serial?.let { card += Row("Application serial", it.hex(), mono = true) }
         if (env != null) {
             env["EnvNetworkId"]?.let { card += Row("Network", RavKav.network(it)) }
+            env["EnvIssuer"]?.let { card += Row("Issuer", "$it · ${RavKav.operator(it)}",
+                detail = env["EnvCountry"]?.let { c -> "country %03X".format(c) + if (c == 0x376L) " · Israel" else "" }) }
+            env["EnvIssuanceNumber"]?.let { card += Row("Issuance number", it.toString(), mono = true) }
             env["EnvApplicationIssueDate"]?.let { card += Row("Issued", RavKav.date(it) ?: "—") }
             env["EnvApplicationValidityEndDate"]?.let { card += Row("Valid until", RavKav.date(it) ?: "—") }
             val id = env["HolderIdNumber"]
             card += Row("Card type", if (id == null || id == 0L) "Anonymous" else "Personal")
             if (id != null && id != 0L) card += Row("Holder ID number", id.toString(), sensitive = true, mono = true)
             env["HolderBirthDate"]?.let { b -> RavKav.bcdDate(b)?.let { card += Row("Holder birth date", it, sensitive = true) } }
+            env["HolderCompany"]?.takeIf { it != 0L }?.let {
+                card += Row("Company", "$it · ${Lookup.get("COMPANIES", it)?.substringAfter("] - ") ?: "unknown"}", sensitive = true)
+            }
+            env["HolderCompanyId"]?.takeIf { it != 0L }?.let { card += Row("Company ID", it.toString(), sensitive = true, mono = true) }
+            for (n in 1..2) env["HolderProfile$n"]?.let { p ->
+                val until = env["HolderProfile${n}ValidUntil"]?.let(RavKav::date)
+                if (p != 0L || until != null) card += Row("Profile $n", RavKav.profile(p) + (until?.let { " · until $it" } ?: ""), sensitive = true)
+            }
             env["PayMethod"]?.let { card += Row("Pay method code", it.toString()) }
         }
         d.challenge?.takeIf { it.size >= 3 }?.let {
@@ -110,66 +138,88 @@ object Report {
         card += Row("Read at", d.time.atZone(RavKav.Zone).format(timeFmt))
         blocks += Block("Card", rows = card)
 
-        // Balance and contracts
-        val contractRows = x.contracts.filterNot { it.decoded.fields.all { f -> f.value == 0L || f.value == null } }.map { c ->
-            val r = c.decoded
-            val tariff = r["ContractTariff"] ?: 0
-            val use = RavKav.tariffUse(tariff)
-            val counter = c.counter
-            val what = when {
-                counter == null -> "no counter"
-                use == 3 -> "balance ${RavKav.agorot(counter)}"
-                use == 2 -> "$counter trips left"
-                else -> "counter $counter"
-            }
-            val from = r["ContractStartDate"]?.let(RavKav::date)
-            val to = r["ContractEndDate"]?.let(RavKav::date)
-            Row("Contract ${c.index}  (${c.file} #${c.record})",
-                "$what · ${RavKav.TARIFF_USE[use]?.substringBefore(" (") ?: "tariff $tariff"}",
-                detail = listOfNotNull(
-                    r["ContractProvider"]?.let { "operator $it · ${RavKav.operator(it)}" },
-                    "tariff $tariff",
-                    from?.let { "from $it" }, to?.let { "until $it" },
-                    r["ContractSaleDate"]?.let(RavKav::date)?.let { "sold $it" },
-                    r["ContractSaleDevice"]?.takeIf { it != 0L }?.let { "device $it" },
-                ).joinToString(" · "))
-        }
-        val balance = x.contracts.filter { RavKav.tariffUse(it.decoded["ContractTariff"] ?: 0) == 3 }.mapNotNull { it.counter }.sum()
+        val contractRows = x.contracts.filterNot { it.decoded.data.isAllZero() }.map { contractRow(x, it) }
+        val balance = x.contracts.filter { isMoney(it.decoded) }.mapNotNull { it.counter }.sum()
         blocks += Block("Contracts", subtitle = if (balance > 0) "Stored value: ${RavKav.agorot(balance)}" else null,
             rows = contractRows.ifEmpty { listOf(Row("—", "No contracts on the card", dim = true)) })
 
-        // Trips
-        blocks += Block("Trips and loads", subtitle = "Newest first, as stored",
-            rows = x.events.sortedByDescending { it.decoded["EventDateTime"] ?: 0 }.map { eventRow(it) }
+        blocks += Block("Trips and loads", subtitle = "Newest first",
+            rows = x.events.sortedByDescending { it.decoded["EventDateTime"] ?: 0 }.map { eventRow(x, it) }
                 .ifEmpty { listOf(Row("—", "No events", dim = true)) })
-        if (x.specialEvents.isNotEmpty()) blocks += Block("Special events", rows = x.specialEvents.map { eventRow(it) },
-            note = "Decoded with the event layout; the special-events layout may differ.")
+        if (x.specialEvents.isNotEmpty()) blocks += Block("Special events", rows = x.specialEvents.map { eventRow(x, it) },
+            note = "Same layout as events (cardpeek parses them identically).")
         return Page("Summary", blocks)
     }
 
-    private fun eventRow(e: Event): Row {
+    private fun contractRow(x: Decoded, c: Contract): Row {
+        val r = c.decoded
+        val counter = c.counter
+        val what = when {
+            counter == null -> "no counter"
+            isMoney(r) -> "balance ${RavKav.agorot(counter)}"
+            isTrips(r) -> "$counter trips left"
+            else -> "counter $counter"
+        }
+        val desc = RavKav.contractDescription(ettA(r), r["ContractTicketTypeB"])
+            ?: RavKav.TARIFF_USE[counterUse(r) ?: -1]?.substringBefore(" (") ?: "contract"
+        val validity = buildList {
+            startDate(x, r)?.let { add("from $it") }
+            r["ContractEndDate"]?.let(RavKav::date)?.let { add("until $it") }
+            r["ContractValidMonths"]?.let { add(when (it) { 1L -> "until month end"; 129L -> "until end of service day"; 0L -> "cancelled"; else -> "valid months $it" }) }
+        }
+        val locations = r.fields.filter { it.present && it.value != null && it.path.startsWith("ValidityLocations/") }.mapNotNull { f ->
+            when (f.name) {
+                "RouteId" -> "cluster ${f.value} ${Lookup.name("ROUTES", f.value!!) ?: ""}".trim()
+                "SpatialZones" -> "zones ${RavKav.zones(f.value!!)}"
+                "OriginStation" -> "from ${Lookup.get("RAIL_LOCATIONS2", f.value!!) ?: f.value}"
+                "DestinationStation" -> "to ${Lookup.get("RAIL_LOCATIONS2", f.value!!) ?: f.value}"
+                else -> null
+            }
+        }
+        return Row(
+            "Contract ${c.index}  (${c.file} #${c.record})",
+            "$what · $desc",
+            detail = listOfNotNull(
+                r["ContractType"]?.let { "type $it: ${Lookup.get("CONTRACT_TYPES", it) ?: "unknown"}" },
+                r["ContractProvider"]?.let { "operator $it · ${RavKav.operator(it)}" },
+                r["ContractProfile"]?.let { "profile ${RavKav.profile(it)}" },
+                validity.joinToString(" ").ifEmpty { null },
+                r["ContractRestrictDuration"]?.takeIf { x.layout == Layout.CARDPEEK }?.let { "transfers for ${RavKav.durationMinutes(it, r["ContractRestrictCode"])} min" },
+                locations.joinToString(", ").ifEmpty { null },
+                r["ContractSaleDate"]?.let(RavKav::date)?.let { "sold $it" },
+                r["ContractSaleDevice"]?.takeIf { it != 0L }?.let { "device $it" },
+            ).joinToString(" · "),
+        )
+    }
+
+    private fun eventRow(x: Decoded, e: Event): Row {
         val r = e.decoded
-        val code = r["EventCode"] ?: 0
-        val type = (code and 0xF).toInt()
-        val transport = (code shr 4).toInt()
+        val type = eventType(r) ?: 0
         val op = r["EventServiceProvider"]
-        val opName = if (type == 13 && op?.toInt() == RavKav.TOPUP_APP_PROVIDER) "Rav-Kav top-up app" else op?.let(RavKav::operator)
+        val opName = if (type == 13L && op?.toInt() == RavKav.TOPUP_APP_PROVIDER) "Rav-Kav top-up app" else op?.let(RavKav::operator)
         val route = r["EventRouteNumber"]?.takeIf { it != 0L }?.let { if (op?.toInt() == RavKav.EGGED) it % 1000 else it }
-        val title = listOfNotNull(
-            RavKav.TRANSPORT[transport] ?: "transport $transport",
-            route?.let { "line $it" },
-        ).joinToString(" ")
+        val cpLine = if (x.layout == Layout.CARDPEEK) RavKav.cardpeekLine(r)?.third else null
+        val title = listOfNotNull(transport(r), route?.let { "line $it" }).joinToString(" · ")
+        val loc = r["EventLocationId"]?.takeIf { it != 0L }?.let {
+            if (op?.toInt() == RavKav.ISRAEL_RAILWAYS) "station ${Lookup.get("RAIL_LOCATIONS", it) ?: it}" else "stop code $it (GTFS)"
+        }
+        val price = r["EventPriceAmount"]?.let { v ->
+            val contract = r["EventContractPointer"] ?: 0
+            if (x.layout == Layout.CARDPEEK && v in 1L..20L && type != 6L && contract in 1L..8L) "debit $v trip(s)" else "price ${RavKav.agorot(v)}"
+        }
         return Row(
             r["EventDateTime"]?.let(RavKav::dateTime) ?: "no time",
-            "$title · ${RavKav.EVENT_TYPES[type] ?: "type $type"}",
+            "$title · ${RavKav.eventType(type)}",
             detail = listOfNotNull(
                 opName?.let { "operator $op · $it" },
-                r["EventPriceAmount"]?.let { "price ${RavKav.agorot(it)}" },
-                r["EventLocationId"]?.takeIf { it != 0L }?.let { "location $it (likely the GTFS stop code)" },
+                price,
+                loc,
                 r["EventVehicleId"]?.takeIf { it != 0L }?.let { "vehicle $it" },
+                r["EventInterchangeArea"]?.let { "interchange ${Lookup.get("INTERCHANGE_AREAS", it) ?: it}" },
                 r["EventContractPointer"]?.let { "contract $it" },
                 r["EventTransferFlag"]?.takeIf { it != 0L }?.let { "transfer" },
-                r["EventFirstStampDateTime"]?.let(RavKav::dateTime)?.let { "first stamp $it" },
+                r["EventFirstStampDateTime"]?.takeIf { it != r["EventDateTime"] }?.let(RavKav::dateTime)?.let { "first stamp $it" },
+                cpLine?.takeIf { it != route }?.let { "cardpeek's fixed-offset rule reads line $it" },
                 "${e.file} #${e.record}",
             ).joinToString(" · "),
         )
@@ -190,40 +240,53 @@ object Report {
     private fun leftover(r: En1545.Result): List<Row> {
         val rows = mutableListOf<Row>()
         if (r.truncated) rows += Row("note", "Layout runs past the record: some fields cut off", dim = true)
-        if (r.leftoverBits > 0) rows += Row("@%3d +%-2d leftover".format(r.endBit, r.leftoverBits),
-            "${r.leftoverBits} bits after the last field", mono = true, dim = true)
+        if (r.leftoverBits > 0) {
+            val tail = Bits(r.data)
+            val nonZero = (r.endBit until r.totalBits).any { tail.get(it, 1) == 1L }
+            rows += Row("@%3d +%-2d leftover".format(r.endBit, r.leftoverBits),
+                "${r.leftoverBits} bits after the last field" + if (nonZero) " · NOT all zero" else " · all zero",
+                mono = true, dim = !nonZero)
+        }
         return rows
     }
 
     private fun decodedPage(x: Decoded): Page {
         val blocks = mutableListOf<Block>()
+        blocks += Block("Layout: ${x.layout.label}", note = "Field layout from ${x.layout.source}. Switch layouts above to compare the same bits read the other way.")
         x.environment.forEach { (n, r) ->
-            blocks += Block("Environment #$n", subtitle = if (n == 1) "Ticketing environment and holder (layout: Metrodroid)"
-                else "Second environment record, decoded with the same layout (it may not match)", rows = fieldRows(r))
+            blocks += Block("Environment #$n", subtitle = "Ticketing environment and holder", rows = fieldRows(r))
         }
-        x.contracts.forEach { c ->
+        x.contracts.filterNot { it.decoded.data.isAllZero() }.forEach { c ->
             blocks += Block("Contract ${c.index} · ${c.file} #${c.record}",
                 subtitle = c.counter?.let { "Counter ${c.index}: $it (0x%06X)".format(it) },
                 rows = fieldRows(c.decoded))
         }
+        val empty = x.contracts.count { it.decoded.data.isAllZero() }
+        if (empty > 0) blocks += Block("Empty contract records", note = "$empty all-zero records not shown here; see Files.")
         if (x.counters.isNotEmpty()) blocks += Block("Counters", subtitle = x.counterSource,
             rows = x.counters.mapIndexed { i, v ->
-                val c = x.contracts.firstOrNull { it.index == i + 1 }
-                val use = c?.decoded?.get("ContractTariff")?.let(RavKav::tariffUse)
-                Row("Counter ${i + 1}", "$v (0x%06X)".format(v) + when (use) {
-                    3 -> " · ${RavKav.agorot(v)}"; 2 -> " · $v trips"; else -> ""
+                val c = x.contracts.firstOrNull { it.index == i + 1 }?.takeUnless { it.decoded.data.isAllZero() }
+                val money = c?.decoded?.let(::isMoney) == true
+                val trips = c?.decoded?.let(::isTrips) == true
+                Row("Counter ${i + 1}", "$v (0x%06X)".format(v) + when {
+                    money -> " · ${RavKav.agorot(v)}"; trips -> " · $v trips"; else -> ""
                 }, mono = true, detail = c?.let { "contract ${it.index}" } ?: "no contract at this index")
             })
-        x.events.forEach { e -> blocks += Block("Event · ${e.file} #${e.record}", rows = fieldRows(e.decoded)) }
-        x.specialEvents.forEach { e -> blocks += Block("Special event #${e.record}",
-            subtitle = "Decoded with the event layout (may not match)", rows = fieldRows(e.decoded)) }
+        x.events.forEach { e -> blocks += Block("Event · ${e.file} #${e.record}", rows = fieldRows(e.decoded) + cardpeekLineRow(x, e)) }
+        x.specialEvents.forEach { e -> blocks += Block("Special event #${e.record}", rows = fieldRows(e.decoded) + cardpeekLineRow(x, e)) }
         return Page("Decoded", blocks)
+    }
+
+    private fun cardpeekLineRow(x: Decoded, e: Event): List<Row> {
+        if (x.layout != Layout.CARDPEEK) return emptyList()
+        val (off, len, v) = RavKav.cardpeekLine(e.decoded) ?: return emptyList()
+        return listOf(Row("@%3d +%-2d (derived) line".format(off, len), "$v · cardpeek's per-operator fixed-offset line rule", mono = true,
+            detail = "bits ${Bits(e.decoded.data).bitString(off, len)}"))
     }
 
     private fun filesPage(d: CardDump, x: Decoded): Page {
         val blocks = mutableListOf<Block>()
 
-        // NFC tag
         val t = d.tag
         blocks += Block("NFC tag", rows = listOfNotNull(
             Row("UID", t.uid.hex().ifEmpty { "—" }, mono = true, detail = "Often random per tap on ISO 14443-B cards"),
@@ -234,7 +297,7 @@ object Report {
             t.hiLayerResponse?.let { Row("Higher-layer response (ATTRIB)", it.hex(), mono = true) },
             t.maxTransceive?.let { Row("Max transceive", "$it bytes") },
             t.extendedLength?.let { Row("Extended length APDUs", if (it) "yes" else "no") },
-            Row("CLA used", "0x%02X".format(d.cla) + if (d.cla == 0x94) " (Calypso rev 1/2)" else " (ISO)"),
+            Row("CLA used", "0x%02X".format(d.cla) + if (d.cla == 0x94) " (Calypso rev 1/2; cardpeek and the article use 94)" else " (ISO)"),
         ))
         (t.historicalBytes ?: t.hiLayerResponse)?.let { h ->
             val parsed = Calypso.parseHistorical(h)
@@ -242,7 +305,6 @@ object Report {
                 note = "Meanings per the Digital Whisper article; CD21 cards in CD97 compatibility mode report CD97 values.")
         }
 
-        // Application FCI
         d.fci?.let { fci ->
             val app = x.app
             blocks += Block("Application 1TIC.ICA · FCI", rows = tlvRows(app?.tlv ?: emptyList(), 0), hex = hexDump(fci))
@@ -259,7 +321,6 @@ object Report {
             ))
         }
 
-        // Files
         for (f in d.files) blocks += fileBlock(f)
         if (d.sweep.isNotEmpty()) for (f in d.sweep) blocks += fileBlock(f)
         else blocks += Block("SFI sweep", note = "No other SFI (1–31) answered.")
@@ -285,7 +346,7 @@ object Report {
         val hex = f.records.joinToString("\n\n") { r ->
             "Record ${r.number} (${r.data.size} bytes)${if (r.data.isAllZero()) " · all zero" else ""}\n${hexDump(r.data)}"
         }.ifEmpty { null }
-        return Block("${s.name}", subtitle = if (f.records.isEmpty()) "nothing read" else null, rows = rows,
+        return Block(s.name, subtitle = if (f.records.isEmpty()) "nothing read" else null, rows = rows,
             hex = hex, hexSensitive = s.sensitive)
     }
 
@@ -294,7 +355,8 @@ object Report {
         val value = when {
             n.constructed -> "${n.value.size} bytes"
             n.tag == 0x84 -> "${n.value.hex()}  \"${String(n.value, Charsets.US_ASCII).filter { it.code in 0x20..0x7E }}\""
-            n.tag == 0xC7 && n.value.size >= 8 -> "${n.value.hex()}  → card number ${n.value.uint(4, 4)}"
+            n.tag == 0xC7 && n.value.size >= 8 ->
+                "${n.value.hex()}  → card number ${n.value.uint(4, 4)} (low 4 bytes, Metrodroid) · ${"%010d".format(n.value.uint(0, 8))} (all 8, cardpeek)"
             else -> n.value.hex()
         }
         listOf(Row("${"  ".repeat(depth)}${n.tagHex} $name", value, mono = true)) + tlvRows(n.children, depth + 1)
@@ -302,10 +364,10 @@ object Report {
 
     // ---- Text export ------------------------------------------------------------------------
 
-    fun text(d: CardDump, mask: Boolean): String = buildString {
-        appendLine("Rav-Kav debug dump · ${d.time.atZone(RavKav.Zone).format(timeFmt)} (Israel time)")
-        if (mask) appendLine("Personal data (ID number, birth date, environment/ID records) is hidden.")
-        for (p in pages(d)) {
+    fun text(d: CardDump, mask: Boolean, layout: Layout = Layout.CARDPEEK): String = buildString {
+        appendLine("Rav-Kav debug dump · ${d.time.atZone(RavKav.Zone).format(timeFmt)} (Israel time) · layout: ${layout.label}")
+        if (mask) appendLine("Personal data (ID number, birth date, profiles, company, environment/ID records) is hidden.")
+        for (p in pages(d, layout)) {
             appendLine()
             appendLine("==================== ${p.title.uppercase()} ====================")
             for (b in p.blocks) {

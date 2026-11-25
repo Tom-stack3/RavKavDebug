@@ -1,31 +1,126 @@
 package com.ravkavdebug.parse
 
+import com.ravkavdebug.parse.En1545.At
 import com.ravkavdebug.parse.En1545.Bitmap
 import com.ravkavdebug.parse.En1545.Field
 import com.ravkavdebug.parse.En1545.Group
+import com.ravkavdebug.parse.En1545.IfClear
 import com.ravkavdebug.parse.En1545.Kind
 import com.ravkavdebug.parse.En1545.Num
+import com.ravkavdebug.parse.En1545.Repeat
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
+/** Which public reverse-engineering the record layouts follow. They disagree in places. */
+enum class Layout(val label: String, val source: String) {
+    CARDPEEK("cardpeek", "cardpeek scripts/calypso/c376.lua (Anthony Berkow, 2013–2017)"),
+    METRODROID("Metrodroid", "Metrodroid transit/ravkav"),
+}
+
 /**
- * Rav-Kav record layouts (Israeli Calypso data model, "c376n3").
+ * Rav-Kav record layouts (Israeli Calypso data model) and their lookups.
  *
- * Field order and widths follow Metrodroid's RavKav implementation (GPLv3); the file tree,
- * record counts and counter file come from Tomer Hadad's Digital Whisper article
- * (issue 124, Dec 2020). Fields named "Unknown…" are on the card but undocumented publicly.
+ * The file tree, record counts, counters file and access rights come from Tomer Hadad's Digital
+ * Whisper article (issue 124, Dec 2020); field layouts from cardpeek and Metrodroid (both GPLv3).
  */
 object RavKav {
     val Zone: ZoneId = ZoneId.of("Asia/Jerusalem")
     private val Epoch: LocalDate = LocalDate.of(1997, 1, 1)
     private val EpochInstant: Instant = Instant.parse("1997-01-01T00:00:00Z")
 
-    /** 20-bit EnvNetworkId values Metrodroid accepts as Rav-Kav (country 0x376 = Israel, BCD). */
+    /** 20-bit country + issuer values Metrodroid accepts as Rav-Kav (country 0x376 = Israel, BCD). */
     val NETWORKS = setOf(0x37602L, 0x37603L)
 
-    val ENVIRONMENT: List<Field> = listOf(
+    // ---- cardpeek layouts --------------------------------------------------------------------
+
+    private val CP_ENVIRONMENT: List<Field> = listOf(
+        Num("EnvVersionNumber", 3),
+        Num("EnvCountry", 12, Kind.COUNTRY_BCD),
+        Num("EnvIssuer", 8, Kind.OPERATOR),
+        Num("EnvIssuanceNumber", 26),
+        Num("EnvApplicationIssueDate", 14, Kind.DATE),
+        Num("EnvApplicationValidityEndDate", 14, Kind.DATE),
+        Num("PayMethod", 3),
+        Num("HolderBirthDate", 32, Kind.DATE_BCD, sensitive = true),
+        Num("HolderCompany", 14, Kind.COMPANY, sensitive = true),
+        Num("HolderCompanyId", 30, sensitive = true),
+        Num("HolderIdNumber", 30, Kind.ID_NUMBER, sensitive = true),
+        Group("Profile1", listOf(Num("HolderProfile1", 6, Kind.PROFILE, sensitive = true), Num("HolderProfile1ValidUntil", 14, Kind.DATE))),
+        Group("Profile2", listOf(Num("HolderProfile2", 6, Kind.PROFILE, sensitive = true), Num("HolderProfile2ValidUntil", 14, Kind.DATE))),
+    )
+
+    private val CP_CONTRACT: List<Field> = listOf(
+        Num("Version", 3),
+        Num("ContractStartDate", 14, Kind.DATE_INVERTED),
+        Num("ContractProvider", 8, Kind.OPERATOR),
+        Num("ContractTransportAccess", 2),
+        Num("ContractCounterUse", 3, Kind.COUNTER_USE),
+        Num("ContractTicketType", 6, Kind.TICKET_TYPE),
+        Num("ContractSaleDate", 14, Kind.DATE),
+        Num("ContractSaleDevice", 12),
+        Num("ContractSaleNumber", 10),
+        Num("ContractInterchange", 1, Kind.FLAG),
+        Bitmap("ContractValidityBitmap", listOf(
+            Num("ContractValidity1", 5, Kind.HEX),
+            Num("ContractRestrictCode", 5),
+            Num("ContractRestrictDuration", 6, Kind.DURATION),
+            Num("ContractEndDate", 14, Kind.DATE),
+            Num("ContractValidMonths", 8, Kind.VALID_MONTHS),
+            Num("ContractValidity5", 32, Kind.HEX),
+            Num("ContractProfile", 6, Kind.PROFILE),
+            Num("ContractValidity7", 32, Kind.HEX),
+            Group("ContractValidity8_9", listOf(Num("ContractValidity8", 16, Kind.HEX), Num("ContractValidity9", 16, Kind.HEX))),
+        )),
+        Repeat("ValidityLocations", max = 7, tag = Num("ValidityType", 4, Kind.VALIDITY_TYPE), end = 15, cases = mapOf(
+            0 to listOf(Num("RouteId", 10, Kind.ROUTE_SYSTEM), Num("SpatialZones", 12, Kind.ZONES)),
+            1 to listOf(Num("RouteId", 10, Kind.ROUTE_SYSTEM), Num("TariffCode", 8)),
+            3 to listOf(Num("RailValidity", 16), Num("OriginStation", 8, Kind.RAIL_STATION2), Num("DestinationStation", 8, Kind.RAIL_STATION2)),
+            7 to listOf(Num("RouteId", 10, Kind.ROUTE_SYSTEM), Num("TariffCode", 8)),
+            8 to listOf(Num("RouteId", 10, Kind.ROUTE_SYSTEM), Num("TariffCode", 8), Num("Validity8Unknown", 14, Kind.HEX)),
+            9 to listOf(Num("ContractTicketTypeB", 3), Num("ContractType", 11, Kind.CONTRACT_TYPE)),
+            11 to listOf(Num("Validity11", 21, Kind.HEX)),
+            14 to listOf(Num("RailRouteId", 10), Num("SpatialZones", 12, Kind.ZONES)),
+        )),
+        At("ContractAuthenticator", 224, Num("ContractAuthenticator", 8)),
+    )
+
+    private val CP_EVENT: List<Field> = listOf(
+        Num("EventVersion", 3),
+        Num("EventServiceProvider", 8, Kind.OPERATOR),
+        Num("EventContractPointer", 4),
+        Num("EventLineType", 4, Kind.LINE_TYPE),
+        Num("EventType", 4, Kind.EVENT_TYPE),
+        Num("EventDateTime", 30, Kind.DATE_TIME),
+        Num("EventTransferFlag", 1, Kind.FLAG),
+        Num("EventFirstStampDateTime", 30, Kind.DATE_TIME),
+        Group("BestContractPriorities", (1..8).map { Num("Priority$it", 4) }),
+        Bitmap("EventLocationBitmap", listOf(
+            Num("EventLocationId", 16, Kind.LOCATION),
+            Num("EventRouteNumber", 16, Kind.ROUTE),
+            Num("StopEnRoute", 8, Kind.RAIL_STATION2),
+            Num("EventLocation3", 12, Kind.HEX),
+            Num("EventVehicleId", 14),
+            Num("EventUnknown25", 25, Kind.HEX),
+            Num("EventInterchangeArea", 8, Kind.INTERCHANGE_AREA),
+        )),
+        IfClear("EventExtension", "EventLocationBitmap", 0x20, listOf(
+            Bitmap("EventExtensionBitmap", listOf(
+                Group("EventPrice", listOf(
+                    Num("RouteSystem", 10, Kind.ROUTE_SYSTEM),
+                    Num("FareCode", 8),
+                    Num("EventPriceAmount", 16, Kind.DEBIT),
+                )),
+                Num("EventExtension2", 32, Kind.HEX),
+                Num("EventExtension3", 32, Kind.HEX),
+            )),
+        )),
+    )
+
+    // ---- Metrodroid layouts ------------------------------------------------------------------
+
+    private val MD_ENVIRONMENT: List<Field> = listOf(
         Num("EnvVersionNumber", 3),
         Num("EnvNetworkId", 20, Kind.NETWORK),
         Num("EnvUnknownA", 26, Kind.HEX),
@@ -33,11 +128,11 @@ object RavKav {
         Num("EnvApplicationValidityEndDate", 14, Kind.DATE),
         Num("PayMethod", 3),
         Num("HolderBirthDate", 32, Kind.DATE_BCD, sensitive = true),
-        Num("EnvUnknownB", 44, Kind.HEX),
+        Num("EnvUnknownB", 44, Kind.HEX, sensitive = true),
         Num("HolderIdNumber", 30, Kind.ID_NUMBER, sensitive = true),
     )
 
-    val CONTRACT: List<Field> = listOf(
+    private val MD_CONTRACT: List<Field> = listOf(
         Num("Version", 3),
         Num("ContractStartDate", 14, Kind.DATE),
         Num("ContractProvider", 8, Kind.OPERATOR),
@@ -59,7 +154,7 @@ object RavKav {
         )),
     )
 
-    val EVENT: List<Field> = listOf(
+    private val MD_EVENT: List<Field> = listOf(
         Num("EventVersion", 3),
         Num("EventServiceProvider", 8, Kind.OPERATOR),
         Num("EventContractPointer", 4),
@@ -69,7 +164,7 @@ object RavKav {
         Num("EventFirstStampDateTime", 30, Kind.DATE_TIME),
         Num("EventContractPrefs", 32, Kind.HEX),
         Bitmap("EventBitmap1", listOf(
-            Num("EventLocationId", 16),
+            Num("EventLocationId", 16, Kind.LOCATION),
             Num("EventRouteNumber", 16, Kind.ROUTE),
             Num("StopEnRoute", 8),
             Num("EventUnknownA", 12, Kind.HEX),
@@ -88,13 +183,17 @@ object RavKav {
         )),
     )
 
+    fun environment(l: Layout) = if (l == Layout.CARDPEEK) CP_ENVIRONMENT else MD_ENVIRONMENT
+    fun contract(l: Layout) = if (l == Layout.CARDPEEK) CP_CONTRACT else MD_CONTRACT
+    fun event(l: Layout) = if (l == Layout.CARDPEEK) CP_EVENT else MD_EVENT
+
     // ---- Lookups --------------------------------------------------------------------------
 
     /**
-     * Operator codes. Rav-Kav's service-provider byte appears to use the Ministry of Transport
-     * operator ids (the same as the MOT GTFS agency_id); not confirmed against an official table.
+     * Current operator names by Ministry of Transport operator id (the GTFS agency_id), which
+     * Rav-Kav's issuer byte matches. Ids not here fall back to cardpeek's (older) issuer table.
      */
-    val OPERATORS: Map<Int, String> = mapOf(
+    private val OPERATORS: Map<Int, String> = mapOf(
         2 to "Israel Railways · רכבת ישראל",
         3 to "Egged · אגד",
         4 to "Electra Afikim Transport (ex Egged Taavura) · אלקטרה אפיקים תחבורה",
@@ -124,42 +223,45 @@ object RavKav {
         40 to "United Tours · יונייטד טורס",
         135 to "Derech Egged · דרך אגד",
     )
+    const val ISRAEL_RAILWAYS = 2
     const val EGGED = 3
+    const val METROPOLINE = 15
     /** Metrodroid: a top-up (type 13) with provider 0x19 is the Rav-Kav top-up app. */
     const val TOPUP_APP_PROVIDER = 0x19
 
-    val EVENT_TYPES: Map<Int, String> = mapOf(
-        1 to "Board (tap on)",
-        2 to "Exit (tap off)",
-        6 to "Board, transfer",
-        7 to "Exit, transfer",
-        9 to "Cancelled",
-        13 to "Top-up / contract load",
+    /** Metrodroid's names for the high nibble of EventCode. */
+    private val MD_TRANSPORT: Map<Int, String> = mapOf(
+        0 to "Unspecified", 1 to "Bus", 2 to "Intercity bus", 3 to "Metro", 4 to "Light rail / tram",
+        5 to "Train", 6 to "Ferry", 8 to "Parking", 9 to "Taxi", 11 to "Top-up",
     )
 
-    val TRANSPORT: Map<Int, String> = mapOf(
-        0 to "Unspecified",
-        1 to "Bus",
-        2 to "Intercity bus",
-        3 to "Metro",
-        4 to "Light rail / tram",
-        5 to "Train",
-        6 to "Ferry",
-        8 to "Parking",
-        9 to "Taxi",
-        11 to "Top-up",
-    )
-
-    /** ContractTariff bits 6–8 (3 bits): what the contract's counter means. */
+    /** Metrodroid: ContractTariff bits 6–8. */
     val TARIFF_USE: Map<Int, String> = mapOf(
+        0 to "Counter not used",
         2 to "Trip count (counter = trips left)",
         3 to "Stored value / ערך צבור (counter = agorot)",
     )
 
-    /** Tariffs Metrodroid names. */
-    val TARIFF_NAMES: Map<Int, String> = mapOf(641 to "Generic trips")
-
     fun tariffUse(tariff: Long): Int = ((tariff shr 6) and 0x7).toInt()
+
+    fun operator(id: Long): String = OPERATORS[id.toInt()] ?: Lookup.name("ISSUERS", id) ?: "unknown operator"
+    fun eventType(t: Long): String = Lookup.get("EVENT_TYPES", t)?.removeSuffix(" -")?.trim() ?: "type $t"
+    fun lineType(t: Long): String = Lookup.get("LINE_TYPES", t) ?: "line type $t"
+    fun transportMd(t: Long): String = MD_TRANSPORT[t.toInt()] ?: "transport $t"
+    fun ticketType(t: Long): String = Lookup.get("TICKET_TYPES", t)?.takeUnless { it == t.toString() } ?: "ticket type $t"
+    fun profile(p: Long): String = Lookup.name("PROFILES", p) ?: "profile $p"
+
+    /** "Aggregate value / Value 1 / Payment of NIS 30" from ETT_A and ETT_B. */
+    fun contractDescription(ettA: Long?, ettB: Long?): String? {
+        if (ettA == null) return null
+        return ettB?.let { Lookup.get("CONTRACT_DESCRIPTIONS", "$ettA.$it") } ?: Lookup.get("TICKET_TYPES", ettA)?.takeUnless { it == ettA.toString() }
+    }
+
+    /** cardpeek: 12 zone bits, bit 0 = zone 1. */
+    fun zones(v: Long): String = (1..12).filter { v and (1L shl (it - 1)) != 0L }.joinToString(",").ifEmpty { "none" }
+
+    /** cardpeek: minutes = value × 5 when the restriction code is 16, else × 30. */
+    fun durationMinutes(v: Long, restrictCode: Long?): Long = v * if (restrictCode == 16L) 5 else 30
 
     // ---- Formatting ----------------------------------------------------------------------
 
@@ -168,10 +270,11 @@ object RavKav {
 
     fun date(days: Long): String? = if (days == 0L) null else Epoch.plusDays(days).format(dateFmt)
 
+    /** cardpeek: the contract start date is stored with its 14 bits inverted. */
+    fun invertedDate(v: Long): String? = date(v xor 0x3FFF)
+
     fun dateTime(sec: Long): String? =
         if (sec == 0L) null else EpochInstant.plusSeconds(sec).atZone(Zone).format(dateTimeFmt)
-
-    fun instant(sec: Long): Instant? = if (sec == 0L) null else EpochInstant.plusSeconds(sec)
 
     fun bcdDate(v: Long): String? {
         if (v == 0L) return null
@@ -182,20 +285,28 @@ object RavKav {
 
     fun agorot(v: Long): String = "₪%d.%02d".format(v / 100, v % 100)
 
-    fun operator(id: Long): String = OPERATORS[id.toInt()]?.let { "$it" } ?: "unknown operator"
-
-    fun eventCode(code: Long): String {
-        val transport = (code shr 4).toInt()
-        val type = (code and 0xF).toInt()
-        return "${TRANSPORT[transport] ?: "transport $transport"} · ${EVENT_TYPES[type] ?: "type $type"}" +
-            "  (transport=$transport, type=$type)"
-    }
-
     fun network(v: Long): String {
         val country = "%03X".format(v shr 8)
         val net = "%02X".format(v and 0xFF)
         val known = if (v in NETWORKS) "Rav-Kav" else "not a known Rav-Kav network"
         return "country $country${if (country == "376") " (Israel)" else ""}, network $net · $known"
+    }
+
+    /**
+     * cardpeek's line-number rule: it ignores the bitmap's line field and reads the line at a
+     * fixed bit offset per operator. Returns (offset, bits, value) or null when it doesn't apply.
+     */
+    fun cardpeekLine(r: En1545.Result): Triple<Int, Int, Long>? {
+        val issuer = r["EventServiceProvider"]?.toInt() ?: return null
+        val loc = r["EventLocationBitmap"] ?: 0
+        val (off, len) = when {
+            issuer == EGGED -> (155 + if (loc and 8 != 0L) 12 else 0) to 10
+            issuer == METROPOLINE -> 123 to 32
+            issuer != ISRAEL_RAILWAYS && issuer != 14 && issuer != 16 -> 145 to 10
+            else -> return null
+        }
+        val v = Bits(r.data).get(off, len) ?: return null
+        return Triple(off, len, v)
     }
 
     /** Fills [En1545.Decoded.text] for every field, using the other values for context. */
@@ -204,34 +315,63 @@ object RavKav {
         for (f in r.fields) {
             val v = f.value
             f.text = when {
+                f.fixedText != null -> f.fixedText
                 f.isGroup -> "${f.bits} bits"
                 !f.present && f.offset < 0 -> "absent (bitmap bit clear)"
                 v == null -> "cut off: record ends before this field"
                 f.isBitmap -> "0b${f.rawBits.replace(" ", "")} → " + presentList(r, f)
-                else -> when (f.kind) {
-                    Kind.NUMBER -> v.toString()
-                    Kind.HEX -> "0x" + v.toString(16).uppercase().padStart((f.bits + 3) / 4, '0')
-                    Kind.FLAG -> if (v != 0L) "yes (1)" else "no (0)"
-                    Kind.DATE -> date(v)?.let { "$it  ($v days since 1997-01-01)" } ?: "none (0)"
-                    Kind.DATE_TIME -> dateTime(v)?.let { "$it Israel time  ($v s since 1997-01-01 UTC)" } ?: "none (0)"
-                    Kind.DATE_BCD -> bcdDate(v) ?: "none (0)"
-                    Kind.AGOROT -> "${agorot(v)}  ($v agorot)"
-                    Kind.OPERATOR -> "$v · ${operator(v)}"
-                    Kind.EVENT_CODE -> "0x%02X · %s".format(v, eventCode(v))
-                    Kind.NETWORK -> "0x%05X · %s".format(v, network(v))
-                    Kind.TARIFF -> {
-                        val use = tariffUse(v)
-                        "$v (0x${v.toString(16)}) · use=$use: ${TARIFF_USE[use] ?: "other"}" +
-                            (TARIFF_NAMES[v.toInt()]?.let { " · $it" } ?: "")
-                    }
-                    Kind.ROUTE -> if (v == 0L) "none (0)"
-                        else if (provider?.toInt() == EGGED) "line ${v % 1000}  (raw $v; Egged: raw mod 1000)"
-                        else "line $v"
-                    Kind.ID_NUMBER -> if (v == 0L) "0 · anonymous card" else "$v · personal card"
-                }
+                else -> value(f, v, r, provider)
             }
         }
         return r
+    }
+
+    private fun value(f: En1545.Decoded, v: Long, r: En1545.Result, provider: Long?): String = when (f.kind) {
+        Kind.NUMBER -> v.toString()
+        Kind.HEX -> "0x" + v.toString(16).uppercase().padStart((f.bits + 3) / 4, '0')
+        Kind.FLAG -> if (v != 0L) "yes (1)" else "no (0)"
+        Kind.DATE -> date(v)?.let { "$it  ($v days since 1997-01-01)" } ?: "none (0)"
+        Kind.DATE_INVERTED -> if (v == 0L || v == 0x3FFFL) "none ($v)"
+            else "${invertedDate(v)}  (stored inverted: $v xor 0x3FFF = ${v xor 0x3FFF}; read plainly: ${date(v)})"
+        Kind.DATE_TIME -> dateTime(v)?.let { "$it Israel time  ($v s since 1997-01-01 UTC)" } ?: "none (0)"
+        Kind.DATE_BCD -> bcdDate(v) ?: "none (0)"
+        Kind.COUNTRY_BCD -> "%03X".format(v).let { if (it == "376") "376 · Israel" else "$it (BCD)" }
+        Kind.AGOROT -> "${agorot(v)}  ($v agorot)"
+        Kind.DEBIT -> {
+            val type = r["EventType"]
+            val contract = r["EventContractPointer"] ?: 0
+            if (v > 0 && type != 6L && contract in 1L..8L && v < 21) "$v trip(s)  (cardpeek: small debits on a contract count trips)"
+            else "${agorot(v)}  ($v agorot)"
+        }
+        Kind.OPERATOR -> "$v · ${operator(v)}"
+        Kind.COMPANY -> if (v == 0L) "0 · none" else "$v · ${Lookup.get("COMPANIES", v)?.substringAfter("] - ") ?: "unknown company"}"
+        Kind.PROFILE -> "$v · ${profile(v)}"
+        Kind.ID_NUMBER -> if (v == 0L) "0 · anonymous card" else "$v · personal card"
+        Kind.EVENT_CODE -> "0x%02X · %s · %s  (transport=%d, type=%d)".format(v, transportMd(v shr 4), eventType(v and 0xF), v shr 4, v and 0xF)
+        Kind.EVENT_TYPE -> "$v · ${eventType(v)}"
+        Kind.LINE_TYPE -> "$v · ${lineType(v)}"
+        Kind.TARIFF -> tariffUse(v).let { use -> "$v (0x${v.toString(16)}) · use=$use: ${TARIFF_USE[use] ?: "other"} · ETT_A=${v and 0x3F}: ${ticketType(v and 0x3F)}" }
+        Kind.COUNTER_USE -> "$v · ${TARIFF_USE[v.toInt()] ?: "other"}"
+        Kind.TICKET_TYPE -> "$v · ${ticketType(v)}"
+        Kind.NETWORK -> "0x%05X · %s".format(v, network(v))
+        Kind.ROUTE -> if (v == 0L) "none (0)"
+            else if (provider?.toInt() == EGGED) "line ${v % 1000}  (raw $v; Egged: raw mod 1000)"
+            else "line $v"
+        Kind.ROUTE_SYSTEM -> "$v · ${Lookup.name("ROUTES", v) ?: "unknown cluster"}"
+        Kind.LOCATION -> if (provider?.toInt() == ISRAEL_RAILWAYS) "$v · ${Lookup.get("RAIL_LOCATIONS", v) ?: "unknown station"}"
+            else "$v · GTFS stop code"
+        Kind.RAIL_STATION2 -> "$v · ${Lookup.get("RAIL_LOCATIONS2", v) ?: "unknown station"}"
+        Kind.INTERCHANGE_AREA -> "$v · ${Lookup.get("INTERCHANGE_AREAS", v) ?: "area $v"}"
+        Kind.DURATION -> "$v → ${durationMinutes(v, r["ContractRestrictCode"])} minutes  (×${if (r["ContractRestrictCode"] == 16L) 5 else 30})"
+        Kind.VALID_MONTHS -> when (v) {
+            0L -> "0 · validity cancelled"
+            1L -> "1 · until the end of the start month"
+            129L -> "129 · until the end of the service day (04:30 next day)"
+            else -> "$v · unknown value"
+        }
+        Kind.VALIDITY_TYPE -> "$v · ${Lookup.get("VALIDITY_TYPES", v) ?: "type $v"}"
+        Kind.ZONES -> "0x%03X · zones %s".format(v, zones(v))
+        Kind.CONTRACT_TYPE -> "$v · ${Lookup.get("CONTRACT_TYPES", v) ?: "unknown contract type"}"
     }
 
     private fun presentList(r: En1545.Result, bitmap: En1545.Decoded): String {

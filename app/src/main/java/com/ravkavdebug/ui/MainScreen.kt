@@ -59,6 +59,7 @@ import com.ravkavdebug.UiState
 import com.ravkavdebug.nfc.CardDump
 import com.ravkavdebug.nfc.Exchange
 import com.ravkavdebug.parse.Block
+import com.ravkavdebug.parse.Layout
 import com.ravkavdebug.parse.Page
 import com.ravkavdebug.parse.Report
 import com.ravkavdebug.parse.hex
@@ -96,7 +97,7 @@ fun MainScreen(state: UiState, onShare: () -> Unit, onOpenNfcSettings: () -> Uni
             state.nfc == NfcStatus.MISSING -> Empty("This phone has no NFC", "A Rav-Kav can only be read over NFC.")
             state.nfc == NfcStatus.OFF -> Empty("NFC is off", "Turn it on to read the card.", "Open NFC settings", onOpenNfcSettings)
             dump == null -> Waiting(state)
-            else -> DumpView(dump, state.mask)
+            else -> DumpView(dump, state)
         }
     }
 }
@@ -133,9 +134,17 @@ private fun Waiting(state: UiState) {
 }
 
 @Composable
-private fun DumpView(dump: CardDump, mask: Boolean) {
-    val pages = remember(dump) { Report.pages(dump) }
+private fun DumpView(dump: CardDump, state: UiState) {
+    val mask = state.mask
+    val pages = remember(dump, state.layout) { Report.pages(dump, state.layout) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Layout", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Layout.entries.forEach { l ->
+            FilterChip(state.layout == l, { state.layout = l }, { Text(l.label) })
+        }
+    }
     val titles = pages.map { it.title } + "APDU log (${dump.log.size})"
     PrimaryScrollableTabRow(selectedTabIndex = tab, edgePadding = 8.dp) {
         titles.forEachIndexed { i, t -> Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t) }) }

@@ -3,6 +3,8 @@ package com.ravkavdebug
 import com.ravkavdebug.parse.Bits
 import com.ravkavdebug.parse.Calypso
 import com.ravkavdebug.parse.En1545
+import com.ravkavdebug.parse.Layout
+import com.ravkavdebug.parse.Lookup
 import com.ravkavdebug.parse.RavKav
 import com.ravkavdebug.parse.Tlv
 import com.ravkavdebug.parse.hexToBytes
@@ -46,7 +48,7 @@ class DecodeTest {
             .put(days(2019, 3, 4), 14).put(days(2029, 3, 3), 14)
             .put(2, 3).put(0x19850615, 32).put(0, 44).put(123456782, 30)
             .bytes()
-        val r = RavKav.describe(En1545.decode(RavKav.ENVIRONMENT, rec))
+        val r = RavKav.describe(En1545.decode(RavKav.environment(Layout.METRODROID), rec))
         assertEquals(0x37602L, r["EnvNetworkId"])
         assertEquals("2019-03-04", RavKav.date(r["EnvApplicationIssueDate"]!!))
         assertEquals("2029-03-03", RavKav.date(r["EnvApplicationValidityEndDate"]!!))
@@ -67,7 +69,7 @@ class DecodeTest {
             .put(days(2025, 1, 1), 14).put(77, 12).put(5, 10).put(1, 1)
             .put(0b000001000, 9).put(days(2025, 1, 31), 14)
             .bytes()
-        val r = RavKav.describe(En1545.decode(RavKav.CONTRACT, rec))
+        val r = RavKav.describe(En1545.decode(RavKav.contract(Layout.METRODROID), rec))
         assertEquals(3, RavKav.tariffUse(r["ContractTariff"]!!))
         assertEquals("2025-01-31", RavKav.date(r["ContractEndDate"]!!))
         assertNull(r["ContractDuration"])
@@ -85,12 +87,12 @@ class DecodeTest {
             .put(0b0000011, 7).put(12345, 16).put(10480, 16) // location + route
             .put(0b001, 3).put(1, 10).put(2, 8).put(600, 16) // price group
             .bytes()
-        val r = RavKav.describe(En1545.decode(RavKav.EVENT, rec))
+        val r = RavKav.describe(En1545.decode(RavKav.event(Layout.METRODROID), rec))
         assertEquals("2026-11-20 08:30:00", RavKav.dateTime(r["EventDateTime"]!!))
         assertEquals(12345L, r["EventLocationId"])
         assertEquals(600L, r["EventPriceAmount"])
         assertTrue(r.fields.first { it.name == "EventRouteNumber" }.text.startsWith("line 480"))
-        assertTrue(r.fields.first { it.name == "EventCode" }.text.contains("Bus · Board"))
+        assertTrue(r.fields.first { it.name == "EventCode" }.text.contains("Bus · Entry"))
         assertFalse(r.truncated)
     }
 

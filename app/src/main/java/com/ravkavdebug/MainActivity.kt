@@ -24,6 +24,7 @@ import androidx.compose.ui.platform.LocalContext
 import com.ravkavdebug.nfc.CardDump
 import com.ravkavdebug.nfc.CardReader
 import com.ravkavdebug.nfc.TagInfo
+import com.ravkavdebug.parse.Layout
 import com.ravkavdebug.parse.Report
 import com.ravkavdebug.parse.hex
 import com.ravkavdebug.ui.MainScreen
@@ -38,6 +39,7 @@ class UiState {
     var sweep by mutableStateOf(true)
     var headers by mutableStateOf(true)
     var challenge by mutableStateOf(true)
+    var layout by mutableStateOf(Layout.CARDPEEK)
 }
 
 enum class NfcStatus { ON, OFF, MISSING }
@@ -126,7 +128,7 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
 
     private fun share() {
         val d = state.dump ?: return
-        val text = Report.text(d, state.mask)
+        val text = Report.text(d, state.mask, state.layout)
         val send = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_SUBJECT, "Rav-Kav dump")
