@@ -1,0 +1,10 @@
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+.kotlin/
+captures/
+# Card dumps can hold personal data (ID number, birth date, trips)
+dumps/
+*.ravkav.txt
