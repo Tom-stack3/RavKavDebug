@@ -242,9 +242,14 @@ object Report {
         if (r.truncated) rows += Row("note", "Layout runs past the record: some fields cut off", dim = true)
         if (r.leftoverBits > 0) {
             val tail = Bits(r.data)
-            val nonZero = (r.endBit until r.totalBits).any { tail.get(it, 1) == 1L }
-            rows += Row("@%3d +%-2d leftover".format(r.endBit, r.leftoverBits),
-                "${r.leftoverBits} bits after the last field" + if (nonZero) " · NOT all zero" else " · all zero",
+            // Fixed-offset fields past the end (the contract authenticator at bit 224) aren't leftovers.
+            val fixed = r.fields.filter { it.present && !it.isGroup && it.offset >= r.endBit }
+                .map { it.offset until it.offset + it.bits }
+            val free = (r.endBit until r.totalBits).filter { b -> fixed.none { b in it } }
+            val nonZero = free.any { tail.get(it, 1) == 1L }
+            val note = if (fixed.isEmpty()) "" else " (not counting ${fixed.sumOf { it.count() }} bits of fixed-offset fields)"
+            rows += Row("@%3d +%-2d leftover".format(r.endBit, free.size),
+                "${free.size} bits after the last field$note" + if (nonZero) " · NOT all zero" else " · all zero",
                 mono = true, dim = !nonZero)
         }
         return rows

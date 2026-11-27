@@ -105,6 +105,9 @@ class CardReader(private val t: Transport, private val options: Options = Option
 
     private class CardLost(msg: String) : Exception(msg)
 
+    /** The file being read when the card went away, so its records so far still show. */
+    private var partial: FileRead? = null
+
     fun read(tag: TagInfo): CardDump {
         var fci: ByteArray? = null
         val files = mutableListOf<FileRead>()
@@ -143,6 +146,7 @@ class CardReader(private val t: Transport, private val options: Options = Option
                 }
             }
         } catch (e: CardLost) {
+            partial?.let { p -> if (files.none { it.spec == p.spec }) files += p }
             error = "Lost the card mid-read (${e.message}). Showing what was read; hold it still and try again."
         }
         return CardDump(tag, java.time.Instant.now(), fci, cla, files, sweep, challenge, rt2, log.toList(), error)
@@ -174,6 +178,8 @@ class CardReader(private val t: Transport, private val options: Options = Option
         val records = mutableListOf<Record>()
         var stop = "read ${spec.maxRecords} records (the expected maximum)"
         for (n in 1..spec.maxRecords) {
+            partial = FileRead(spec, records.toList(), "card lost while reading record $n",
+                "READ RECORD by SFI (P2=%02X)".format((spec.sfi shl 3) or 4))
             var ex = send("READ RECORD ${spec.name} #$n (SFI %02X)".format(spec.sfi),
                 Calypso.readRecord(cla, n, spec.sfi, le), spec.sensitive)
             val sw = ex.sw ?: 0
@@ -182,6 +188,9 @@ class CardReader(private val t: Transport, private val options: Options = Option
                     Calypso.readRecord(cla, n, spec.sfi, sw and 0xFF), spec.sensitive)
             } else if (sw == 0x6700 && le != 0) {
                 ex = send("READ RECORD ${spec.name} #$n, Le=00", Calypso.readRecord(cla, n, spec.sfi, 0), spec.sensitive)
+            } else if (ex.ok && ex.data.isEmpty() && le == 0) {
+                // Some cards answer Le=00 with 9000 and no data: ask for a full 29-byte record.
+                ex = send("READ RECORD ${spec.name} #$n, Le=1D", Calypso.readRecord(cla, n, spec.sfi, 0x1D), spec.sensitive)
             }
             if (ex.ok) {
                 records += Record(n, ex.data)
@@ -190,6 +199,7 @@ class CardReader(private val t: Transport, private val options: Options = Option
                 break
             }
         }
+        partial = null
         return FileRead(spec, records, stop, "READ RECORD by SFI (P2=%02X)".format((spec.sfi shl 3) or 4))
     }
 

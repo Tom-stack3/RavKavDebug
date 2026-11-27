@@ -103,6 +103,14 @@ class ReaderTest {
         assertTrue(d.log.last().error != null)
     }
 
+    @Test fun cardLostMidFileKeepsRecordsReadSoFar() {
+        // SELECT, CLA 00 probe (refused), CLA 94 probe, env #1 answer; the card goes on env #2.
+        val d = CardReader(FakeCard(mapOf(0x07 to listOf(env(), env())), loseAfter = 4)).read(tag)
+        val envFile = d.files.single()
+        assertEquals(1, envFile.records.size)
+        assertTrue(envFile.stopReason.startsWith("card lost"))
+    }
+
     @Test fun maskedTextHidesPersonalData() {
         val withId = BitWriter().put(1, 3).put(0x37602, 20).put(0, 26).put(1, 14).put(2, 14)
             .put(0, 3).put(0x19900101, 32).put(0, 44).put(987654321, 30).bytes()

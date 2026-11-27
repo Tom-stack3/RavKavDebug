@@ -120,9 +120,27 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
         } finally {
             try { iso.close() } catch (_: Exception) {}
         }
+        save(dump)
         runOnUiThread {
             state.reading = false
             state.dump = dump
+        }
+    }
+
+    /**
+     * Keeps every read in app-private storage, unmasked and in both layouts, so a dump can be
+     * pulled over adb (`run-as com.ravkavdebug`) without retyping it. Other apps can't read it.
+     */
+    private fun save(d: CardDump) {
+        try {
+            val dir = java.io.File(filesDir, "dumps").apply { mkdirs() }
+            val stamp = java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
+                .withZone(java.time.ZoneId.systemDefault()).format(d.time)
+            for (l in Layout.entries) {
+                java.io.File(dir, "$stamp-${l.name.lowercase()}.txt").writeText(Report.text(d, false, l))
+            }
+        } catch (_: Exception) {
+            // Saving is a convenience; the screen still shows the read.
         }
     }
 
