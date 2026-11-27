@@ -67,7 +67,7 @@ object Calypso {
         val maxRecords: Int,
         val content: Content,
         val about: String,
-        /** Access rights per the article's table for File Structure #1. Keys: 1 issuer, 2 load, 3 debit. */
+        /** Access rights per the article's table for File Structure #1. Keys: 1 issuer, 2 load, 3 debit. The card's own header is shown next to it. */
         val rights: String? = null,
         val sensitive: Boolean = false,
     ) {
@@ -111,9 +111,11 @@ object Calypso {
         FileSpec("ID", 0x03, listOf(0x0003), 1, Content.ID,
             "Personal data, PIN-protected; Rav-Kav seems not to use it.",
             "read: PIN", sensitive = true),
-        FileSpec("Free", 0x01, listOf(0x2F10), 1, Content.FREE,
-            "The only file that can always be read and written without keys.",
+        FileSpec("Free", 0x05, listOf(0x2F10), 1, Content.FREE,
+            "Free file. The article says anyone can write it; a real card's header says update and write need the debit key. Its header gives SFI 05.",
             "read always · update always · write always"),
+        FileSpec("Unknown SFI 10", 0x10, emptyList(), 1, Content.UNKNOWN,
+            "Not in the article or cardpeek. Found by the SFI sweep: one 29-byte record, all zero on the first card read. Answers Le=00 with no data."),
     )
 
     val KNOWN_SFIS: Set<Int> = FILES.map { it.sfi }.toSet()
@@ -209,9 +211,35 @@ object Calypso {
         )
         if (p.size >= 9) f += "Access conditions" to p.copyOfRange(5, 9).hex()
         if (p.size >= 13) f += "Key indexes" to p.copyOfRange(9, 13).hex()
+        if (p.size >= 13) accessRights(p.u8(2), p.copyOfRange(5, 9), p.copyOfRange(9, 13)).forEach { f += it }
         if (p.size >= 14) f += "DF status" to "0x%02X".format(p.u8(13))
         if (p.size > 14) f += "Remaining bytes" to p.copyOfRange(14, p.size).hex()
         return FileHeader(f, p.u8(4), p.u8(3))
+    }
+
+    /** Key index → the key's role, as in the article: 1 issuer, 2 load, 3 debit. */
+    private val KEY_ROLES = mapOf(1 to "issuer", 2 to "load", 3 to "debit")
+
+    /**
+     * The card's own access rights, one line per access group. Group names follow the Calypso
+     * convention for the EF type (counters: read, update, decrease, increase). Values decoded:
+     * 1F always, 00 never, 01 PIN, 12 secure session with that group's key. These four are the
+     * ones Rav-Kav uses; each matched the article's table on a real card. Others show raw.
+     */
+    fun accessRights(efType: Int, ac: ByteArray, keys: ByteArray): List<Pair<String, String>> {
+        val groups = if (efType == 0x08 || efType == 0x09) listOf("read", "update", "decrease", "increase")
+            else listOf("read", "update / append", "write", "group 3")
+        return groups.mapIndexed { i, g ->
+            val key = keys.u8(i)
+            val who = when (ac.u8(i)) {
+                0x1F -> "always"
+                0x00 -> "never"
+                0x01 -> "PIN"
+                0x12 -> "secure session, key $key" + (KEY_ROLES[key]?.let { " ($it)" } ?: "")
+                else -> "AC 0x%02X, key %d (meaning not known)".format(ac.u8(i), key)
+            }
+            "  $g" to who
+        }
     }
 
     // ---- Historical bytes ----------------------------------------------------------------

@@ -65,6 +65,10 @@ class CardDump(
     val log: List<Exchange>,
     /** Set when the read ended early (card moved away, not a Calypso card…). */
     val error: String?,
+    /** What was asked for; a saved read replays with the same options. */
+    val options: CardReader.Options = CardReader.Options(),
+    /** Reads answered from the previous, interrupted tap instead of the card. */
+    val reused: Int = 0,
 ) {
     fun file(content: Calypso.Content): List<FileRead> = files.filter { it.spec.content == content }
 }
@@ -74,9 +78,14 @@ class CardDump(
  * READ RECORD and GET CHALLENGE only. It never opens a secure session (which would use up
  * one of the card's transaction counter steps) and never writes.
  */
-class CardReader(private val t: Transport, private val options: Options = Options()) {
+class CardReader(
+    private val t: Transport,
+    private val options: Options = Options(),
+    /** Called after every command with the number sent so far. */
+    private val onProgress: (Int) -> Unit = {},
+) {
 
-    class Options(
+    data class Options(
         /** Also try every other SFI (1–31) to find files not on the map. */
         val sweepSfis: Boolean = true,
         /** SELECT each known file by path to get its header (record size/count, access conditions). */
@@ -99,6 +108,7 @@ class CardReader(private val t: Transport, private val options: Options = Option
                 (System.nanoTime() - start) / 1_000_000, sensitive)
         }
         log += ex
+        onProgress(log.size)
         if (ex.error != null) throw CardLost(ex.error)
         return ex
     }
@@ -108,7 +118,7 @@ class CardReader(private val t: Transport, private val options: Options = Option
     /** The file being read when the card went away, so its records so far still show. */
     private var partial: FileRead? = null
 
-    fun read(tag: TagInfo): CardDump {
+    fun read(tag: TagInfo, time: java.time.Instant = java.time.Instant.now()): CardDump {
         var fci: ByteArray? = null
         val files = mutableListOf<FileRead>()
         val sweep = mutableListOf<FileRead>()
@@ -147,9 +157,9 @@ class CardReader(private val t: Transport, private val options: Options = Option
             }
         } catch (e: CardLost) {
             partial?.let { p -> if (files.none { it.spec == p.spec }) files += p }
-            error = "Lost the card mid-read (${e.message}). Showing what was read; hold it still and try again."
+            error = "Lost the card mid-read (${e.message}). Showing what was read. Tap again: what's already read is kept and the rest is read."
         }
-        return CardDump(tag, java.time.Instant.now(), fci, cla, files, sweep, challenge, rt2, log.toList(), error)
+        return CardDump(tag, time, fci, cla, files, sweep, challenge, rt2, log.toList(), error, options, (t as? ResumingTransport)?.reused ?: 0)
     }
 
     /** Calypso rev 1/2 cards want CLA 94; rev 3 accepts 00. Try 00 first, as Metrodroid does. */
@@ -234,3 +244,31 @@ class CardReader(private val t: Transport, private val options: Options = Option
 
 /** For logs: "00 A4 04 00 08 …". */
 fun Exchange.commandHex() = command.hex()
+
+/**
+ * Resumes an interrupted read: READ RECORD by SFI commands that the previous tap already got an
+ * answer to are answered from it, and everything else goes to the card. SELECTs always go to the
+ * card, so the card's current file stays right. If the card's FCI differs from the previous
+ * tap's (another card), nothing is reused.
+ */
+class ResumingTransport(private val card: Transport, previous: CardDump) : Transport {
+    private val prevFci = previous.fci
+    private val answers: Map<String, ByteArray> = previous.log
+        .filter { it.response != null && it.ok && isSfiRead(it.command) }
+        .associate { it.command.hex("") to it.response!! }
+    private var sameCard: Boolean? = null
+    var reused = 0
+        private set
+
+    override fun transceive(command: ByteArray): ByteArray {
+        if (sameCard == true) answers[command.hex("")]?.let { reused++; return it }
+        val r = card.transceive(command)
+        if (sameCard == null && command.size > 1 && command[1] == 0xA4.toByte() && command[2] == 0x04.toByte()) {
+            sameCard = prevFci != null && r.size >= 2 && r.copyOf(r.size - 2).contentEquals(prevFci)
+        }
+        return r
+    }
+
+    private fun isSfiRead(c: ByteArray) = c.size >= 4 && c[1] == 0xB2.toByte() &&
+        (c[3].toInt() and 0x07) == 0x04 && (c[3].toInt() and 0xFF) shr 3 != 0
+}

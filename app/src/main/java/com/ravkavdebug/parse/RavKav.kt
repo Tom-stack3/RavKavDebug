@@ -190,8 +190,8 @@ object RavKav {
     // ---- Lookups --------------------------------------------------------------------------
 
     /**
-     * Current operator names by Ministry of Transport operator id (the GTFS agency_id), which
-     * Rav-Kav's issuer byte matches. Ids not here fall back to cardpeek's (older) issuer table.
+     * English names by Ministry of Transport operator id (the GTFS agency_id), which Rav-Kav's
+     * operator bytes match. Checked against the GTFS agency.txt of November 2026.
      */
     private val OPERATORS: Map<Int, String> = mapOf(
         2 to "Israel Railways · רכבת ישראל",
@@ -207,8 +207,8 @@ object RavKav {
         16 to "Superbus · סופרבוס",
         18 to "Kavim · קווים",
         20 to "Carmelit · כרמלית",
-        21 to "Jerusalem Light Rail (CityPass / Kfir) · הרכבת הקלה ירושלים",
-        22 to "Tel Aviv Light Rail (Tavlit) · הרכבת הקלה תל אביב",
+        21 to "Kfir (Jerusalem Light Rail) · כפיר",
+        22 to "Tavlit (Tel Aviv Light Rail) · תבל",
         23 to "Galim · גלים",
         24 to "Golan Regional Council · מועצה אזורית גולן",
         25 to "Electra Afikim · אלקטרה אפיקים",
@@ -221,7 +221,7 @@ object RavKav {
         38 to "Extra Jerusalem · אקסטרה ירושלים",
         39 to "Dan Netivim · דן נתיבים",
         40 to "United Tours · יונייטד טורס",
-        135 to "Derech Egged · דרך אגד",
+        135 to "Derech Egged Otef Yerushalayim · דרך אגד עוטף ירושלים",
     )
     const val ISRAEL_RAILWAYS = 2
     const val EGGED = 3
@@ -244,8 +244,26 @@ object RavKav {
 
     fun tariffUse(tariff: Long): Int = ((tariff shr 6) and 0x7).toInt()
 
-    fun operator(id: Long): String = OPERATORS[id.toInt()] ?: Lookup.name("ISSUERS", id) ?: "unknown operator"
+    /** English name from [OPERATORS], else the GTFS agency name, else cardpeek's 2017 issuer table. */
+    fun operator(id: Long): String = OPERATORS[id.toInt()] ?: Lookup.get("AGENCY", id)?.let(Lookup::isolate)
+        ?: Lookup.name("ISSUERS", id)?.let { "$it (cardpeek 2017; not in today's GTFS)" } ?: "unknown operator"
     fun eventType(t: Long): String = Lookup.get("EVENT_TYPES", t)?.removeSuffix(" -")?.trim() ?: "type $t"
+    /** Event types whose cardpeek name doesn't fit what real cards show. */
+    fun eventTypeNote(t: Long): String? = when (t) {
+        4L -> "cardpeek's name. On the light rail it follows an entry, sometimes later and at another stop: meaning uncertain"
+        else -> null
+    }
+
+    /** The line number riders see: Egged stores 1000s on top (Metrodroid). */
+    fun publicLine(provider: Long?, raw: Long): Long = if (provider?.toInt() == EGGED) raw % 1000 else raw
+
+    /** Israeli ID check digit: Luhn over the 9 digits, weights 1,2,1,2… from the left. */
+    fun isValidIsraeliId(id: Long): Boolean {
+        if (id <= 0 || id > 999_999_999) return false
+        val digits = "%09d".format(id)
+        return digits.withIndex().sumOf { (i, c) -> (c.digitToInt() * (if (i % 2 == 0) 1 else 2)).let { it / 10 + it % 10 } } % 10 == 0
+    }
+
     fun lineType(t: Long): String = Lookup.get("LINE_TYPES", t) ?: "line type $t"
     fun transportMd(t: Long): String = MD_TRANSPORT[t.toInt()] ?: "transport $t"
     fun ticketType(t: Long): String = Lookup.get("TICKET_TYPES", t)?.takeUnless { it == t.toString() } ?: "ticket type $t"
@@ -283,6 +301,10 @@ object RavKav {
         return "${s.substring(0, 4)}-${s.substring(4, 6)}-${s.substring(6, 8)}"
     }
 
+    /** A read's time on the phone, Israel time. */
+    fun instant(t: java.time.Instant): String =
+        t.atZone(Zone).format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"))
+
     fun agorot(v: Long): String = "₪%d.%02d".format(v / 100, v % 100)
 
     fun network(v: Long): String {
@@ -318,6 +340,8 @@ object RavKav {
                 f.fixedText != null -> f.fixedText
                 f.isGroup -> "${f.bits} bits"
                 !f.present && f.offset < 0 -> "absent (bitmap bit clear)"
+                f.cutBits > 0 && !f.present -> "cut off: only ${f.cutBits} of ${f.bits} bits are on the record · " +
+                    "those bits = ${f.value} (0x${f.value!!.toString(16).uppercase()})"
                 v == null -> "cut off: record ends before this field"
                 f.isBitmap -> "0b${f.rawBits.replace(" ", "")} → " + presentList(r, f)
                 else -> value(f, v, r, provider)
@@ -346,20 +370,26 @@ object RavKav {
         Kind.OPERATOR -> "$v · ${operator(v)}"
         Kind.COMPANY -> if (v == 0L) "0 · none" else "$v · ${Lookup.get("COMPANIES", v)?.substringAfter("] - ") ?: "unknown company"}"
         Kind.PROFILE -> "$v · ${profile(v)}"
-        Kind.ID_NUMBER -> if (v == 0L) "0 · anonymous card" else "$v · personal card"
+        Kind.ID_NUMBER -> when {
+            v == 0L -> "0 · anonymous card"
+            isValidIsraeliId(v) -> "$v · valid Israeli ID check digit"
+            else -> "$v · NOT a valid Israeli ID (check digit fails): this field may not hold the full ID number"
+        }
         Kind.EVENT_CODE -> "0x%02X · %s · %s  (transport=%d, type=%d)".format(v, transportMd(v shr 4), eventType(v and 0xF), v shr 4, v and 0xF)
-        Kind.EVENT_TYPE -> "$v · ${eventType(v)}"
+        Kind.EVENT_TYPE -> "$v · ${eventType(v)}" + (eventTypeNote(v)?.let { "  ($it)" } ?: "")
         Kind.LINE_TYPE -> "$v · ${lineType(v)}"
         Kind.TARIFF -> tariffUse(v).let { use -> "$v (0x${v.toString(16)}) · use=$use: ${TARIFF_USE[use] ?: "other"} · ETT_A=${v and 0x3F}: ${ticketType(v and 0x3F)}" }
         Kind.COUNTER_USE -> "$v · ${TARIFF_USE[v.toInt()] ?: "other"}"
         Kind.TICKET_TYPE -> "$v · ${ticketType(v)}"
         Kind.NETWORK -> "0x%05X · %s".format(v, network(v))
-        Kind.ROUTE -> if (v == 0L) "none (0)"
-            else if (provider?.toInt() == EGGED) "line ${v % 1000}  (raw $v; Egged: raw mod 1000)"
-            else "line $v"
+        Kind.ROUTE -> if (v == 0L) "none (0)" else {
+            val line = publicLine(provider, v)
+            (if (line != v) "line $line  (raw $v; Egged: raw mod 1000)" else "line $v") +
+                (provider?.let { Lookup.route(it, line) }?.let { " · GTFS: $it" } ?: "")
+        }
         Kind.ROUTE_SYSTEM -> "$v · ${Lookup.name("ROUTES", v) ?: "unknown cluster"}"
         Kind.LOCATION -> if (provider?.toInt() == ISRAEL_RAILWAYS) "$v · ${Lookup.get("RAIL_LOCATIONS", v) ?: "unknown station"}"
-            else "$v · GTFS stop code"
+            else "$v · ${Lookup.stop(v) ?: "not a stop code in today's GTFS"}"
         Kind.RAIL_STATION2 -> "$v · ${Lookup.get("RAIL_LOCATIONS2", v) ?: "unknown station"}"
         Kind.INTERCHANGE_AREA -> "$v · ${Lookup.get("INTERCHANGE_AREAS", v) ?: "area $v"}"
         Kind.DURATION -> "$v → ${durationMinutes(v, r["ContractRestrictCode"])} minutes  (×${if (r["ContractRestrictCode"] == 16L) 5 else 30})"

@@ -18,11 +18,14 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import com.ravkavdebug.nfc.CardDump
 import com.ravkavdebug.nfc.CardReader
+import com.ravkavdebug.nfc.DumpStore
+import com.ravkavdebug.nfc.ResumingTransport
 import com.ravkavdebug.nfc.TagInfo
 import com.ravkavdebug.parse.Layout
 import com.ravkavdebug.parse.Report
@@ -40,6 +43,14 @@ class UiState {
     var headers by mutableStateOf(true)
     var challenge by mutableStateOf(true)
     var layout by mutableStateOf(Layout.CARDPEEK)
+    /** Commands sent so far in the current read, and how many a full read took last time. */
+    var progress by mutableIntStateOf(0)
+    var expected by mutableIntStateOf(70)
+    /** Saved reads, newest first, and whether the list is open. */
+    var history by mutableStateOf<List<DumpStore.Saved>>(emptyList())
+    var showHistory by mutableStateOf(false)
+    /** An earlier read to compare the shown one with. */
+    var compareWith by mutableStateOf<CardDump?>(null)
 }
 
 enum class NfcStatus { ON, OFF, MISSING }
@@ -62,13 +73,29 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
             MaterialTheme(colorScheme = colors) {
                 MainScreen(state, onShare = ::share, onOpenNfcSettings = {
                     startActivity(Intent(android.provider.Settings.ACTION_NFC_SETTINGS))
-                })
+                }, onOpenSaved = ::openSaved)
             }
         }
     }
 
+    private val dumpDir by lazy { java.io.File(filesDir, "dumps") }
+
+    private fun refreshHistory() {
+        state.history = try { DumpStore.list(dumpDir) } catch (_: Exception) { emptyList() }
+    }
+
+    /** Opens a saved read; with [compare], keeps the shown read and compares it with this one. */
+    private fun openSaved(saved: DumpStore.Saved, compare: Boolean) {
+        val d = try { DumpStore.load(saved.file) } catch (e: Exception) {
+            state.message = "Couldn't open that read: ${e.message}"; return
+        }
+        state.showHistory = false
+        if (compare) state.compareWith = d else { state.dump = d; state.compareWith = null }
+    }
+
     override fun onResume() {
         super.onResume()
+        refreshHistory()
         val a = nfc
         state.nfc = when {
             a == null -> NfcStatus.MISSING
@@ -97,7 +124,9 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
             }
             return
         }
-        runOnUiThread { state.reading = true; state.message = null }
+        // The last read was cut short: reuse what it got, read the rest from the card.
+        val previous = state.dump?.takeIf { it.error?.startsWith("Lost the card") == true }
+        runOnUiThread { state.reading = true; state.message = null; state.progress = 0 }
         val dump = try {
             iso.connect()
             iso.timeout = 3000
@@ -111,9 +140,10 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
                 maxTransceive = iso.maxTransceiveLength,
                 extendedLength = iso.isExtendedLengthApduSupported,
             )
-            CardReader({ iso.transceive(it) }, CardReader.Options(
+            val card = com.ravkavdebug.nfc.Transport { iso.transceive(it) }
+            CardReader(previous?.let { ResumingTransport(card, it) } ?: card, CardReader.Options(
                 sweepSfis = state.sweep, readHeaders = state.headers, challenge = state.challenge,
-            )).read(info)
+            ), onProgress = { n -> runOnUiThread { state.progress = n } }).read(info)
         } catch (e: Exception) {
             runOnUiThread { state.reading = false; state.message = "Couldn't talk to the card: ${e.message ?: e.javaClass.simpleName}" }
             return
@@ -124,20 +154,24 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
         runOnUiThread {
             state.reading = false
             state.dump = dump
+            state.compareWith = null
+            if (dump.error == null) state.expected = dump.log.size
+            if (dump.reused > 0) state.message = "Resumed: ${dump.reused} reads reused from the previous tap."
+            refreshHistory()
         }
     }
 
     /**
-     * Keeps every read in app-private storage, unmasked and in both layouts, so a dump can be
-     * pulled over adb (`run-as com.ravkavdebug`) without retyping it. Other apps can't read it.
+     * Keeps every read in app-private storage: the raw log (.rkd, which History opens and
+     * compares) and the unmasked text in both layouts, so a read can be pulled over adb
+     * (`run-as com.ravkavdebug`). Other apps can't read it.
      */
     private fun save(d: CardDump) {
         try {
-            val dir = java.io.File(filesDir, "dumps").apply { mkdirs() }
-            val stamp = java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
-                .withZone(java.time.ZoneId.systemDefault()).format(d.time)
+            DumpStore.save(dumpDir, d)
+            val stamp = DumpStore.stamp(d.time)
             for (l in Layout.entries) {
-                java.io.File(dir, "$stamp-${l.name.lowercase()}.txt").writeText(Report.text(d, false, l))
+                java.io.File(dumpDir, "$stamp-${l.name.lowercase()}.txt").writeText(Report.text(d, false, l))
             }
         } catch (_: Exception) {
             // Saving is a convenience; the screen still shows the read.

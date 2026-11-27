@@ -62,6 +62,8 @@ object En1545 {
         val isGroup: Boolean = false,
         /** Fixed text for markers (skipped blocks, list ends) instead of a described value. */
         val fixedText: String? = null,
+        /** For a field the record ends inside: how many of its bits are on the record ([value] holds them). */
+        val cutBits: Int = 0,
     )
 
     class Result(val fields: List<Decoded>, val endBit: Int, val totalBits: Int, val truncated: Boolean, val data: ByteArray) {
@@ -82,8 +84,11 @@ object En1545 {
         fun num(f: Num, pos: Int, path: String, depth: Int) {
             val v = bits.get(pos, f.bits)
             if (v == null) truncated = true else vals[f.name] = v
-            out += Decoded(f.name, path, depth, pos, f.bits, v, bits.bitString(pos, f.bits),
-                present = v != null, kind = f.kind, sensitive = f.sensitive)
+            // The record ends inside this field: keep the bits that are there, as a value of their own.
+            val fit = if (v == null) (bits.size - pos).coerceIn(0, f.bits) else 0
+            val partial = if (fit > 0) bits.get(pos, fit) else null
+            out += Decoded(f.name, path, depth, pos, f.bits, v ?: partial, bits.bitString(pos, f.bits),
+                present = v != null, kind = f.kind, sensitive = f.sensitive, cutBits = fit)
         }
 
         fun marker(name: String, path: String, depth: Int, text: String, offset: Int = -1) {

@@ -120,7 +120,9 @@ object Report {
             env["EnvApplicationValidityEndDate"]?.let { card += Row("Valid until", RavKav.date(it) ?: "—") }
             val id = env["HolderIdNumber"]
             card += Row("Card type", if (id == null || id == 0L) "Anonymous" else "Personal")
-            if (id != null && id != 0L) card += Row("Holder ID number", id.toString(), sensitive = true, mono = true)
+            if (id != null && id != 0L) card += Row("Holder ID field", id.toString(), sensitive = true, mono = true,
+                detail = if (RavKav.isValidIsraeliId(id)) "Valid Israeli ID check digit"
+                    else "Not a valid Israeli ID (check digit fails): the card may not store the full ID number here")
             env["HolderBirthDate"]?.let { b -> RavKav.bcdDate(b)?.let { card += Row("Holder birth date", it, sensitive = true) } }
             env["HolderCompany"]?.takeIf { it != 0L }?.let {
                 card += Row("Company", "$it · ${Lookup.get("COMPANIES", it)?.substringAfter("] - ") ?: "unknown"}", sensitive = true)
@@ -143,7 +145,11 @@ object Report {
         blocks += Block("Contracts", subtitle = if (balance > 0) "Stored value: ${RavKav.agorot(balance)}" else null,
             rows = contractRows.ifEmpty { listOf(Row("—", "No contracts on the card", dim = true)) })
 
-        blocks += Block("Trips and loads", subtitle = "Newest first",
+        journeys(x).takeIf { it.isNotEmpty() }?.let {
+            blocks += Block("Journeys", subtitle = "Newest first", rows = it,
+                note = "Events grouped by their first-stamp time: a later stamp that points back to an entry belongs to the same journey.")
+        }
+        blocks += Block("Trips and loads", subtitle = "Every event, newest first",
             rows = x.events.sortedByDescending { it.decoded["EventDateTime"] ?: 0 }.map { eventRow(x, it) }
                 .ifEmpty { listOf(Row("—", "No events", dim = true)) })
         if (x.specialEvents.isNotEmpty()) blocks += Block("Special events", rows = x.specialEvents.map { eventRow(x, it) },
@@ -197,21 +203,20 @@ object Report {
         val type = eventType(r) ?: 0
         val op = r["EventServiceProvider"]
         val opName = if (type == 13L && op?.toInt() == RavKav.TOPUP_APP_PROVIDER) "Rav-Kav top-up app" else op?.let(RavKav::operator)
-        val route = r["EventRouteNumber"]?.takeIf { it != 0L }?.let { if (op?.toInt() == RavKav.EGGED) it % 1000 else it }
+        val route = r["EventRouteNumber"]?.takeIf { it != 0L }?.let { RavKav.publicLine(op, it) }
         val cpLine = if (x.layout == Layout.CARDPEEK) RavKav.cardpeekLine(r)?.third else null
         val title = listOfNotNull(transport(r), route?.let { "line $it" }).joinToString(" · ")
-        val loc = r["EventLocationId"]?.takeIf { it != 0L }?.let {
-            if (op?.toInt() == RavKav.ISRAEL_RAILWAYS) "station ${Lookup.get("RAIL_LOCATIONS", it) ?: it}" else "stop code $it (GTFS)"
-        }
+        val loc = place(r)?.let { "at $it" }
         val price = r["EventPriceAmount"]?.let { v ->
             val contract = r["EventContractPointer"] ?: 0
             if (x.layout == Layout.CARDPEEK && v in 1L..20L && type != 6L && contract in 1L..8L) "debit $v trip(s)" else "price ${RavKav.agorot(v)}"
         }
         return Row(
             r["EventDateTime"]?.let(RavKav::dateTime) ?: "no time",
-            "$title · ${RavKav.eventType(type)}",
+            "$title · ${RavKav.eventType(type)}" + (RavKav.eventTypeNote(type)?.let { " (?)" } ?: ""),
             detail = listOfNotNull(
                 opName?.let { "operator $op · $it" },
+                route?.let { op?.let { o -> Lookup.route(o, it) } }?.let { "GTFS line: $it" },
                 price,
                 loc,
                 r["EventVehicleId"]?.takeIf { it != 0L }?.let { "vehicle $it" },
@@ -223,6 +228,49 @@ object Report {
                 "${e.file} #${e.record}",
             ).joinToString(" · "),
         )
+    }
+
+    /** "יהודית · תל אביב יפו (stop 20707)", or the rail station, or null. */
+    private fun place(r: En1545.Result): String? {
+        val op = r["EventServiceProvider"]
+        return r["EventLocationId"]?.takeIf { it != 0L }?.let {
+            if (op?.toInt() == RavKav.ISRAEL_RAILWAYS) "station ${Lookup.get("RAIL_LOCATIONS", it) ?: it}"
+            else Lookup.stop(it)?.let { name -> "$name (stop $it)" } ?: "stop code $it"
+        }
+    }
+
+    private fun clock(t: Long?): String = t?.let(RavKav::dateTime)?.substringAfter(' ') ?: "?"
+
+    /**
+     * Events grouped into journeys by first-stamp time (falls back to the event's own time), so an
+     * entry and the later stamps that point back to it read as one trip: from, to, how long, paid.
+     */
+    fun journeys(x: Decoded): List<Row> {
+        val groups = x.events.filter { it.decoded["EventDateTime"] != null }
+            .groupBy { it.decoded["EventFirstStampDateTime"]?.takeIf { f -> f != 0L } ?: it.decoded["EventDateTime"]!! }
+        return groups.entries.sortedByDescending { it.key }.map { (start, evs) ->
+            val sorted = evs.sortedBy { it.decoded["EventDateTime"] }
+            val first = sorted.first().decoded
+            val last = sorted.last().decoded
+            val op = first["EventServiceProvider"]
+            val line = first["EventRouteNumber"]?.takeIf { it != 0L }?.let { RavKav.publicLine(op, it) }
+            val from = place(first)
+            val to = place(last)?.takeIf { last["EventLocationId"] != first["EventLocationId"] }
+            val minutes = ((last["EventDateTime"] ?: start) - start) / 60
+            val paid = sorted.mapNotNull { it.decoded["EventPriceAmount"] }.sum()
+            Row(
+                (RavKav.dateTime(start) ?: "?") + if (minutes > 0) " → ${clock(last["EventDateTime"])} ($minutes min)" else "",
+                listOfNotNull(transport(first), line?.let { "line $it" }).joinToString(" · ") +
+                    ": ${from ?: "?"}" + (to?.let { " → $it" } ?: "") + " · paid ${RavKav.agorot(paid)}",
+                detail = sorted.joinToString("\n") { e ->
+                    val r = e.decoded
+                    val t = eventType(r) ?: 0
+                    "${clock(r["EventDateTime"])} ${RavKav.eventType(t)}${if (RavKav.eventTypeNote(t) != null) " (type $t, meaning uncertain)" else ""}" +
+                        " · ${place(r) ?: "no location"}" + (r["EventPriceAmount"]?.let { " · ${RavKav.agorot(it)}" } ?: "") +
+                        " · ${e.file} #${e.record}"
+                },
+            )
+        }
     }
 
     private fun fieldRows(r: En1545.Result): List<Row> = r.fields.map { f ->

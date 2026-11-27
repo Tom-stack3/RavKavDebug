@@ -20,7 +20,9 @@ class CardpeekLayoutTest {
         assertEquals("Aggregate value / Flexible aggregate value", Lookup.get("CONTRACT_DESCRIPTIONS", "6.5"))
         assertEquals("Standard Student", RavKav.profile(19))
         // Unknown in our MOT table, so cardpeek's issuer name is used.
-        assertEquals("Israel Defence Forces", RavKav.operator(250))
+        assertEquals("Israel Defence Forces (cardpeek 2017; not in today's GTFS)", RavKav.operator(250))
+        // GTFS agencies the English table lacks.
+        assertEquals("\u2068מוניות מטרו קו\u2069", RavKav.operator(91))
     }
 
     @Test fun environmentWithProfiles() {
@@ -89,7 +91,7 @@ class CardpeekLayoutTest {
         assertEquals("1 · Urban", text(r, "EventLineType"))
         assertEquals("1 · Entry", text(r, "EventType"))
         assertEquals(8L, r["Priority8"])
-        assertEquals("20001 · GTFS stop code", text(r, "EventLocationId"))
+        assertTrue(text(r, "EventLocationId").startsWith("20001 · \u2068ת. רכבת תל אביב"))
         assertTrue(text(r, "EventInterchangeArea").contains("Intercity"))
         assertTrue(text(r, "RouteSystem").contains("Dan Region - Tel-Aviv"))
         assertEquals(800L, r["EventPriceAmount"])

@@ -1,6 +1,7 @@
 package com.ravkavdebug
 
 import com.ravkavdebug.nfc.CardReader
+import com.ravkavdebug.nfc.ResumingTransport
 import com.ravkavdebug.nfc.TagInfo
 import com.ravkavdebug.nfc.Transport
 import com.ravkavdebug.parse.Calypso.Content
@@ -65,7 +66,7 @@ class ReaderTest {
         .put(0, 3).put(days(2025, 1, 1), 14).put(3, 8).put(0b011_000001, 11)
         .put(days(2025, 1, 1), 14).put(0, 12).put(0, 10).put(0, 1).put(0, 9).bytes()
 
-    private fun card() = FakeCard(mapOf(
+    private fun card(loseAfter: Int = Int.MAX_VALUE) = FakeCard(loseAfter = loseAfter, records = mapOf(
         0x07 to listOf(env(), ByteArray(29)),
         0x09 to listOf(storedValueContract()) + List(7) { ByteArray(29) },
         0x08 to listOf(ByteArray(29)),
@@ -109,6 +110,22 @@ class ReaderTest {
         val envFile = d.files.single()
         assertEquals(1, envFile.records.size)
         assertTrue(envFile.stopReason.startsWith("card lost"))
+    }
+
+    @Test fun aSecondTapResumesAnInterruptedRead() {
+        // The card goes away partway through the contracts file.
+        val first = CardReader(card(loseAfter = 8), CardReader.Options(readHeaders = false, rt2 = false)).read(tag)
+        assertTrue(first.error!!.startsWith("Lost the card"))
+        val again = card()
+        var progress = 0
+        val d = CardReader(ResumingTransport(again, first), CardReader.Options(readHeaders = false, rt2 = false),
+            onProgress = { progress = it }).read(tag)
+        assertNull(d.error)
+        assertTrue(d.reused >= 5)
+        assertEquals(d.log.size, progress)
+        // The card itself only saw what wasn't already read.
+        assertEquals(d.log.size - d.reused, again.sent.size)
+        assertEquals(8, d.file(Content.CONTRACTS).first().records.size)
     }
 
     @Test fun maskedTextHidesPersonalData() {
