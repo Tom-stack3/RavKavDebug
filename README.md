@@ -119,3 +119,8 @@ From a personal card issued in 2022, with stored value and Tel Aviv light rail t
 
 The APK is written to `app/build/outputs/apk/debug/app-debug.apk`. It needs a phone with NFC.
 Rav-Kav cards use ISO 14443-B.
+
+## License
+
+GPLv3 (see [LICENSE](LICENSE)), the same as cardpeek and Metrodroid, whose layouts and lookup
+tables this app uses.
