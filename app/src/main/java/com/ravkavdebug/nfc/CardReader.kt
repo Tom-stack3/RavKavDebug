@@ -69,6 +69,10 @@ class CardDump(
     val options: CardReader.Options = CardReader.Options(),
     /** Reads answered from the previous, interrupted tap instead of the card. */
     val reused: Int = 0,
+    /** Probe: SELECT-by-occurrence responses walking the file directory (may be empty/rejected). */
+    val enumeration: List<Exchange> = emptyList(),
+    /** Probe: VERIFY-with-no-PIN response, reporting PIN tries left without using one. */
+    val pinStatus: Exchange? = null,
 ) {
     fun file(content: Calypso.Content): List<FileRead> = files.filter { it.spec.content == content }
 }
@@ -94,6 +98,8 @@ class CardReader(
         val challenge: Boolean = true,
         /** Try to select the second Calypso application (RT2). */
         val rt2: Boolean = true,
+        /** Extra read-only probes: file-directory enumeration and the PIN retry counter. */
+        val probes: Boolean = true,
     )
 
     private val log = mutableListOf<Exchange>()
@@ -124,6 +130,8 @@ class CardReader(
         val sweep = mutableListOf<FileRead>()
         var challenge: ByteArray? = null
         var rt2: ByteArray? = null
+        var enumeration: List<Exchange> = emptyList()
+        var pinStatus: Exchange? = null
         var error: String? = null
         try {
             val sel = send("SELECT application 1TIC.ICA", Calypso.selectAid(Calypso.AID_TICKETING))
@@ -154,12 +162,41 @@ class CardReader(
                     val r = send("SELECT application 2TIC.ICA (RT2)", Calypso.selectAid(Calypso.AID_RT2))
                     if (r.ok) rt2 = r.data
                 }
+                if (options.probes) {
+                    // Re-select the application (header reads left another EF current) so the walk
+                    // and the PIN query run against the ticketing DF.
+                    send("SELECT application 1TIC.ICA (before probes)", Calypso.selectAid(Calypso.AID_TICKETING))
+                    enumeration = enumerateFiles()
+                    pinStatus = send("VERIFY PIN, empty data (query tries left, uses none)", Calypso.verifyPinQuery(cla))
+                }
             }
         } catch (e: CardLost) {
             partial?.let { p -> if (files.none { it.spec == p.spec }) files += p }
             error = "Lost the card mid-read (${e.message}). Showing what was read. Tap again: what's already read is kept and the rest is read."
         }
-        return CardDump(tag, time, fci, cla, files, sweep, challenge, rt2, log.toList(), error, options, (t as? ResumingTransport)?.reused ?: 0)
+        return CardDump(tag, time, fci, cla, files, sweep, challenge, rt2, log.toList(), error, options,
+            (t as? ResumingTransport)?.reused ?: 0, enumeration, pinStatus)
+    }
+
+    /**
+     * Walks every EF the card is willing to list without a key (SELECT first, then next). Stops
+     * at the first non-OK (no more files, or the command isn't supported), and also stops the
+     * moment the card returns an EF it already returned — some cards accept the command but keep
+     * handing back the same file instead of advancing, which would otherwise loop. The terminating
+     * rejection is kept only when nothing was listed, so the report can say why the walk failed.
+     */
+    private fun enumerateFiles(): List<Exchange> {
+        val out = mutableListOf<Exchange>()
+        var ex = send("Enumerate files: SELECT first EF (P1=02)", Calypso.selectFirstEf(cla))
+        var guard = 0
+        while (ex.ok && guard++ < 32) {
+            val repeat = out.any { it.data.contentEquals(ex.data) }
+            out += ex
+            if (repeat) break
+            ex = send("Enumerate files: SELECT next EF (P1=02)", Calypso.selectNextEf(cla))
+        }
+        if (out.isEmpty()) out += ex
+        return out
     }
 
     /** Calypso rev 1/2 cards want CLA 94; rev 3 accepts 00. Try 00 first, as Metrodroid does. */

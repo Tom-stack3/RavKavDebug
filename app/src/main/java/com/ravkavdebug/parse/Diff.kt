@@ -18,8 +18,19 @@ object Diff {
         val head = mutableListOf(
             Row("Compared", "${at(old.time)} → ${at(new.time)}"),
         )
-        if (oldApp?.serial?.contentEquals(newApp?.serial ?: ByteArray(0)) != true) {
+        val sameCard = oldApp?.serial?.contentEquals(newApp?.serial ?: ByteArray(0)) == true
+        if (!sameCard) {
             head += Row("Warning", "These are different cards (application serials differ)")
+        } else {
+            // Same card: did its radio-layer UID change between taps? A changing UID is an
+            // anti-tracking measure — undone by the application serial, which is identical here
+            // and readable by anyone, so the card stays uniquely identifiable either way.
+            val uidChanged = !old.tag.uid.contentEquals(new.tag.uid)
+            head += Row("Radio UID", "${old.tag.uid.hex().ifEmpty { "—" }} → ${new.tag.uid.hex().ifEmpty { "—" }}", mono = true,
+                detail = if (uidChanged)
+                    "Changed between reads: the card randomizes its UID per tap (anti-tracking). But the application serial is identical and world-readable, so the card is still uniquely trackable."
+                else
+                    "Identical across both reads: the UID did not change, so on its own it already identifies this card tap to tap.")
         }
         val oc = old.challenge?.takeIf { it.size >= 3 }?.uint(0, 3)
         val nc = new.challenge?.takeIf { it.size >= 3 }?.uint(0, 3)

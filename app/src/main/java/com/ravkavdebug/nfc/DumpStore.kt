@@ -74,7 +74,8 @@ object DumpStore {
         }
         // Keep the original log: real timings, and the error text of a lost card.
         return CardDump(tag, time, replayed.fci, replayed.cla, replayed.files, replayed.sweep, replayed.challenge,
-            replayed.rt2Fci, log, listOfNotNull(replayed.error, missing).joinToString(" ").ifEmpty { null }, options)
+            replayed.rt2Fci, log, listOfNotNull(replayed.error, missing).joinToString(" ").ifEmpty { null }, options,
+            enumeration = replayed.enumeration, pinStatus = replayed.pinStatus)
     }
 
     /**

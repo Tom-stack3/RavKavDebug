@@ -29,11 +29,15 @@ class FakeCard(
         if (sent.size > loseAfter) throw java.io.IOException("Tag was lost.")
         val cla = command[0].toInt() and 0xFF
         val ins = command[1].toInt() and 0xFF
-        require(ins in setOf(0xA4, 0xB2, 0x84)) { "reader sent a non-read command: ${command.hex()}" }
+        // Reads, plus the two read-only probes: VERIFY-with-no-PIN (0x20) and SELECT-by-occurrence.
+        require(ins in setOf(0xA4, 0xB2, 0x84, 0x20)) { "reader sent a non-read command: ${command.hex()}" }
         return when (ins) {
-            0xA4 -> if (command[2].toInt() == 0x04) {
-                if (command.copyOfRange(5, 13).contentEquals("1TIC.ICA".toByteArray())) FCI + ok else sw(0x6A82)
-            } else sw(0x6A82)
+            0xA4 -> when (command[2].toInt()) {
+                0x04 -> if (command.copyOfRange(5, 13).contentEquals("1TIC.ICA".toByteArray())) FCI + ok else sw(0x6A82)
+                0x02 -> AID_FCP + ok // SELECT-by-occurrence: like the real card, always the same EF (doesn't advance)
+                else -> sw(0x6A82)
+            }
+            0x20 -> sw(0x63C3) // VERIFY, no PIN sent: 3 tries left
             0xB2 -> {
                 if (cla != 0x94) return sw(0x6E00)
                 val rec = command[2].toInt()
@@ -52,6 +56,8 @@ class FakeCard(
         val ok = byteArrayOf(0x90.toByte(), 0x00)
         fun sw(v: Int) = byteArrayOf((v shr 8).toByte(), v.toByte())
         val FCI = hexToBytes("6F 22 84 08 31544943 2E494341 A5 16 BF0C 13 C7 08 00000000075BCD15 53 07 0A3C1132140000")
+        // FCP (tag 85) for the AID EF, as a real card returns it to SELECT-by-occurrence.
+        val AID_FCP = hexToBytes("85 17 04 04 02 10 01 1F 12 00 00 01 01 01 01 00 00 00 00 00 00 00 20 04 00")
     }
 }
 
@@ -126,6 +132,23 @@ class ReaderTest {
         // The card itself only saw what wasn't already read.
         assertEquals(d.log.size - d.reused, again.sent.size)
         assertEquals(8, d.file(Content.CONTRACTS).first().records.size)
+    }
+
+    @Test fun readOnlyProbesRunAndParse() {
+        val c = card()
+        val d = CardReader(c, CardReader.Options(sweepSfis = false, readHeaders = false, rt2 = false)).read(tag)
+        assertNull(d.error)
+        // VERIFY with no PIN reported the retry counter without using a try.
+        assertEquals(0x63C3, d.pinStatus!!.sw)
+        // The card's occurrence walk doesn't advance, so the reader stops after the first repeat
+        // instead of looping: one "first" + one repeated "next".
+        assertEquals(2, d.enumeration.size)
+        val text = Report.text(d, mask = true)
+        assertTrue(text, text.contains("PIN check: 3 tries left"))
+        assertTrue(text, text.contains("keeps returning the same EF"))
+        // Probes are strictly read-only: no write/verify-with-data/open-session reached the card.
+        assertTrue(d.pinStatus!!.command.hex() == "94 20 00 00")
+        assertTrue(c.sent.none { (it[1].toInt() and 0xFF) !in setOf(0xA4, 0xB2, 0x84, 0x20) })
     }
 
     @Test fun maskedTextHidesPersonalData() {

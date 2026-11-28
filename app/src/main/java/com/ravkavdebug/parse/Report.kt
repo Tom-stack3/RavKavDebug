@@ -1,6 +1,7 @@
 package com.ravkavdebug.parse
 
 import com.ravkavdebug.nfc.CardDump
+import com.ravkavdebug.nfc.Exchange
 import com.ravkavdebug.nfc.FileRead
 import com.ravkavdebug.parse.Calypso.Content
 import java.time.format.DateTimeFormatter
@@ -379,7 +380,38 @@ object Report {
         else blocks += Block("SFI sweep", note = "No other SFI (1–31) answered.")
 
         d.rt2Fci?.let { blocks += Block("Application 2TIC.ICA (RT2) · FCI", rows = tlvRows(Tlv.parse(it), 0), hex = hexDump(it)) }
+        blocks += probeBlocks(d)
         return Page("Files", blocks)
+    }
+
+    /** Read-only probes: file-directory enumeration and the PIN retry counter. */
+    private fun probeBlocks(d: CardDump): List<Block> {
+        val out = mutableListOf<Block>()
+        if (d.enumeration.isNotEmpty()) {
+            val oks = d.enumeration.filter { it.ok }
+            val distinct = oks.distinctBy { it.data.hex("") }
+            fun headerRows(ex: Exchange) = Calypso.parseFileHeader(ex.data)?.fields?.map { Row("  " + it.first, it.second, mono = true) }
+                ?: listOf(Row("  Response", ex.data.hex(), mono = true))
+            out += when {
+                oks.isEmpty() -> Block("Probe · File directory walk", note =
+                    "Listing files without a key is not supported here (first SELECT-by-occurrence → ${d.enumeration.first().statusText}). " +
+                        "So the undocumented SFI 01 / SFI 10 files' access conditions can't be read without a secure session — not a hole, but worth noting.")
+                distinct.size == 1 && oks.size > 1 -> Block("Probe · File directory walk", subtitle = "not usable on this card",
+                    rows = headerRows(distinct.first()),
+                    note = "The card answers SELECT-by-occurrence but keeps returning the same EF (the one shown) instead of advancing, so it can't walk the directory. The undocumented SFI 01 / SFI 10 files' access conditions therefore stay unknown without a secure session.")
+                else -> Block("Probe · File directory walk", subtitle = "${distinct.size} files listed without a key",
+                    rows = distinct.flatMapIndexed { i, ex ->
+                        listOf(Row("File ${i + 1}", "FCP ${ex.data.size} bytes", mono = true)) + headerRows(ex)
+                    },
+                    note = "Every EF the card lists to an unauthenticated reader (SELECT by occurrence). Compare against the known file map above: a file here that isn't on the map is undocumented, and its access-condition bytes show whether it can be written without a key.")
+            }
+        }
+        d.pinStatus?.let { p ->
+            out += Block("Probe · PIN retry counter", rows = listOf(Row("VERIFY, no PIN sent", p.statusText, mono = true)),
+                note = "Asks the PIN-protected ID file how many tries remain, without sending a PIN or using a try. " +
+                    "63Cx = x tries left; 9000 = no PIN set / not required; 6A88 / 6D00 / 6700 / 6985 = the card doesn't answer this query.")
+        }
+        return out
     }
 
     private fun fileBlock(f: FileRead): Block {

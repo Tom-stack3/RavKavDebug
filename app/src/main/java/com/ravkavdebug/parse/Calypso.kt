@@ -12,6 +12,7 @@ object Calypso {
         sw == 0x9000 -> "OK"
         sw shr 8 == 0x61 -> "OK, ${sw and 0xFF} more bytes available"
         sw shr 8 == 0x6C -> "wrong Le: card has ${sw and 0xFF} bytes"
+        sw shr 4 == 0x63C -> "PIN check: ${sw and 0xF} tries left" + if (sw and 0xF == 0) " (blocked)" else ""
         else -> when (sw) {
             0x6200 -> "warning: no information"
             0x6281 -> "warning: data may be corrupted"
@@ -54,6 +55,20 @@ object Calypso {
         byteArrayOf(cla.toByte(), 0xA4.toByte(), 0x00, 0x00, 0x02, (fid shr 8).toByte(), fid.toByte(), 0x00)
     /** GET CHALLENGE: 8 bytes, the first 3 being the card's transaction counter (article). */
     fun getChallenge(cla: Int) = byteArrayOf(cla.toByte(), 0x84.toByte(), 0x00, 0x00, 0x08)
+    /**
+     * SELECT an EF by occurrence under the current DF (ISO 7816-4): P1=02, P2 asks for the FCP
+     * template of the first (04) or next (06) file. A read-only directory walk, to list files —
+     * with their access conditions — that no SFI on the known map points at. Many Calypso rev 2
+     * cards don't implement it and reject the first call; that rejection is itself informative.
+     */
+    fun selectFirstEf(cla: Int) = byteArrayOf(cla.toByte(), 0xA4.toByte(), 0x02, 0x04, 0x00)
+    fun selectNextEf(cla: Int) = byteArrayOf(cla.toByte(), 0xA4.toByte(), 0x02, 0x06, 0x00)
+    /**
+     * VERIFY with an absent data field (ISO 7816-4 case 1, CLA INS P1 P2 only): asks the card how
+     * many PIN tries remain (SW 63Cx) without sending a PIN or using up a try. P2=00 is the global
+     * PIN. Rav-Kav's ID file (SFI 03) is PIN-to-read, so this reports the counter's state.
+     */
+    fun verifyPinQuery(cla: Int) = byteArrayOf(cla.toByte(), 0x20, 0x00, 0x00)
 
     // ---- Card file map -----------------------------------------------------------------------
 
